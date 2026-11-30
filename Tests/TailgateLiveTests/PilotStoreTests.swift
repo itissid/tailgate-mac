@@ -123,12 +123,49 @@ struct PilotStoreTests {
         }
     }
 
+    @Test func savedACLShapeAcceptsOnlyStandaloneRestrictionMetadataAndPinnedGrants() {
+        typealias Rule = PilotStoreRules.ACLRule
+        let pin = Data([1]), other = Data([2])
+        let change = kSecACLAuthorizationChangeACL as String
+        let owner = Rule(authorizations: [change], applications: [pin], prompt: 0)
+        let rights = PilotStoreRules.authorizations.filter { $0 != change }
+        let items = Rule(authorizations: rights, applications: [pin], prompt: 0)
+        let integrity = Rule(authorizations: [kSecACLAuthorizationIntegrity as String], applications: nil, prompt: 0)
+        let partition = Rule(authorizations: [kSecACLAuthorizationPartitionID as String], applications: nil, prompt: 0)
+        let saved = [items, integrity, partition, owner]
+        func accepts(_ rules: [Rule]) -> Bool {
+            PilotStoreRules.restrictionFailure(rules, to: pin, persisted: true) == nil
+        }
+        #expect(accepts(saved))
+        #expect(!PilotStoreRules.restricted(saved, to: pin)) // Never synthesize metadata during construction.
+        for i in saved.indices { #expect(!accepts(saved.enumerated().filter { $0.offset != i }.map(\.element))) }
+        for meta in [integrity, partition] {
+            #expect(!accepts(saved + [meta]))
+            let remainder = saved.filter { $0.authorizations != meta.authorizations }
+            for apps: [Data]? in [[], [pin], [other]] {
+                #expect(!accepts(remainder + [Rule(authorizations: meta.authorizations, applications: apps, prompt: 0)]))
+            }
+            #expect(!accepts(remainder + [Rule(authorizations: meta.authorizations, applications: nil, prompt: 1)]))
+            for extra in [change, kSecACLAuthorizationAny as String, "unexpected"] {
+                #expect(!accepts(remainder + [Rule(authorizations: meta.authorizations + [extra], applications: nil, prompt: 0)]))
+            }
+        }
+        for apps: [Data]? in [nil, [], [other], [pin, other]] {
+            #expect(!accepts([items, integrity, partition, Rule(authorizations: [change], applications: apps, prompt: 0)]))
+            #expect(!accepts([owner, integrity, partition, Rule(authorizations: rights, applications: apps, prompt: 0)]))
+        }
+        for tag in [kSecACLAuthorizationAny as String, "unexpected"] {
+            #expect(!accepts(saved + [Rule(authorizations: [tag], applications: [pin], prompt: 0)]))
+        }
+        #expect(!accepts(saved + [Rule(authorizations: rights, applications: [pin], prompt: 1)]))
+    }
+
     @Test func metadataCategoriesNeverTurnPartitionUnknownOrWildcardRightsIntoGrants() {
         let integrity = kSecACLAuthorizationIntegrity as String
         let partition = kSecACLAuthorizationPartitionID as String
         let wildcard = kSecACLAuthorizationAny as String
-        #expect(PilotStoreRules.classifyAuthorizations([integrity]) == .integrityMetadata)
-        #expect(PilotStoreRules.classifyAuthorizations([partition]) == .rejected(.partitionMetadata))
+        #expect(PilotStoreRules.classifyAuthorizations([integrity]) == .metadata(.integrityMetadata))
+        #expect(PilotStoreRules.classifyAuthorizations([partition]) == .metadata(.partitionMetadata))
         #expect(PilotStoreRules.classifyAuthorizations([]) == .rejected(.authorizationsMissing))
         #expect(PilotStoreRules.classifyAuthorizations(["unknown-private-tag"]) == .rejected(.unsupportedAuthorization))
         for metadata in [integrity, partition] {

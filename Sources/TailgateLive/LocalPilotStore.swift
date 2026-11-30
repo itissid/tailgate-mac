@@ -150,7 +150,7 @@ import Security
         try check(SecACLUpdateAuthorizations(acl, itemRights as CFArray))
         // Removed defaults remain as tombstones in the in-memory list. Check the
         // live entries here; find() checks the entire persisted ACL after add.
-        try validateACLs([owner, acl], trusted: trusted)
+        try validateACLs([owner, acl], trusted: trusted, persisted: false)
         return access
     }
 
@@ -159,27 +159,27 @@ import Security
         try check(SecAccessCopyACLList(access, &list))
         guard let acls = list as? [SecACL] else { throw rejectACL(.listMissing) }
         guard !acls.isEmpty else { throw rejectACL(.listEmpty) }
-        try validateACLs(acls, trusted: trusted)
+        try validateACLs(acls, trusted: trusted, persisted: true)
     }
 
-    private func validateACLs(_ acls: [SecACL], trusted: SecTrustedApplication) throws {
+    private func validateACLs(_ acls: [SecACL], trusted: SecTrustedApplication, persisted: Bool) throws {
         var expected: CFData?
         try check(SecTrustedApplicationCopyData(trusted, &expected))
         guard let expected, CFDataGetLength(expected) > 0 else { throw rejectACL(.expectedApplicationData) }
         var rules: [PilotStoreRules.ACLRule] = []
         for acl in acls {
             guard let tags = SecACLCopyAuthorizations(acl) as? [String] else { throw rejectACL(.authorizationsMissing) }
-            switch PilotStoreRules.classifyAuthorizations(tags) {
-            case .integrityMetadata: continue // Existing checksum exception, never a grant.
-            case .grants: break
-            case .rejected(let reason):
-                // Partition metadata is identified but NOT accepted on a theory.
-                // Do not copy or expose its description/partition-list payload.
-                throw rejectACL(reason)
-            }
-            var applications: CFArray?, description: CFString?
+            let kind = PilotStoreRules.classifyAuthorizations(tags)
+            if case .rejected(let reason) = kind { throw rejectACL(reason) }
+            var applications: CFArray?, unusedDescription: CFString?
             var selector = SecKeychainPromptSelector(rawValue: 0)
-            try check(SecACLCopyContents(acl, &applications, &description, &selector))
+            try check(SecACLCopyContents(acl, &applications, &unusedDescription, &selector))
+            if case .metadata(let reason) = kind {
+                // Do not read or interpret the OS's checksum or partition payload.
+                guard applications == nil else { throw rejectACL(reason) }
+                rules.append(.init(authorizations: tags, applications: nil, prompt: selector.rawValue))
+                continue
+            }
             guard let apps = applications as? [SecTrustedApplication] else { throw rejectACL(.applicationsMissing) }
             guard apps.count == 1 else { throw rejectACL(.applicationCount) }
             var data: CFData?
@@ -187,7 +187,7 @@ import Security
             guard let data else { throw rejectACL(.applicationData) }
             rules.append(.init(authorizations: tags, applications: [data as Data], prompt: selector.rawValue))
         }
-        if let reason = PilotStoreRules.restrictionFailure(rules, to: expected as Data) { throw rejectACL(reason) }
+        if let reason = PilotStoreRules.restrictionFailure(rules, to: expected as Data, persisted: persisted) { throw rejectACL(reason) }
     }
 
     private func rejectACL(_ reason: PilotStoreDiagnostic.ACLFailure) -> MacTrustError {
@@ -339,7 +339,8 @@ enum PilotStoreRules {
     }
 
     enum AuthorizationKind: Equatable {
-        case grants, integrityMetadata
+        case grants
+        case metadata(PilotStoreDiagnostic.ACLFailure)
         case rejected(PilotStoreDiagnostic.ACLFailure)
     }
 
@@ -352,8 +353,8 @@ enum PilotStoreRules {
         guard names.isSubset(of: Set(authorizations + [integrity, partition])) else {
             return .rejected(.unsupportedAuthorization)
         }
-        if tags == [integrity] { return .integrityMetadata }
-        if tags == [partition] { return .rejected(.partitionMetadata) }
+        if tags == [integrity] { return .metadata(.integrityMetadata) }
+        if tags == [partition] { return .metadata(.partitionMetadata) }
         if names.contains(integrity) || names.contains(partition) { return .rejected(.mixedMetadata) }
         return .grants
     }
@@ -362,14 +363,21 @@ enum PilotStoreRules {
         restrictionFailure(rules, to: expected) == nil
     }
 
-    static func restrictionFailure(_ rules: [ACLRule], to expected: Data) -> PilotStoreDiagnostic.ACLFailure? {
+    static func restrictionFailure(_ rules: [ACLRule], to expected: Data, persisted: Bool = false) -> PilotStoreDiagnostic.ACLFailure? {
         guard !expected.isEmpty else { return .expectedApplicationData }
         guard !rules.isEmpty else { return .missingRights }
         var covered = Set<String>()
+        var metadata = Set<String>()
         for rule in rules {
             switch classifyAuthorizations(rule.authorizations) {
             case .grants: break
-            case .integrityMetadata: return .integrityMetadata // Not a grant/coverage.
+            case .metadata(let reason):
+                // security(1): the partition list is an additional ACL restriction.
+                // Accept only the singleton shape seen on the persisted file item;
+                // neither OS entry ever contributes authorization coverage.
+                guard persisted, rule.applications == nil, rule.prompt == 0,
+                      metadata.insert(rule.authorizations[0]).inserted else { return reason }
+                continue
             case .rejected(let reason): return reason
             }
             guard let apps = rule.applications else { return .applicationsMissing }
@@ -377,6 +385,10 @@ enum PilotStoreRules {
             guard apps == [expected] else { return .applicationMismatch }
             guard rule.prompt == 0 else { return .prompt }
             covered.formUnion(rule.authorizations)
+        }
+        if persisted {
+            guard metadata.contains(kSecACLAuthorizationIntegrity as String) else { return .integrityMetadata }
+            guard metadata.contains(kSecACLAuthorizationPartitionID as String) else { return .partitionMetadata }
         }
         return covered == Set(authorizations) ? nil : .missingRights
     }
