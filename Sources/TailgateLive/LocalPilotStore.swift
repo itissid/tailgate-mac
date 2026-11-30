@@ -74,6 +74,14 @@ import Security
         }
     }
 
+    // Admin diagnostic only: exact scratch account, metadata/ref access only.
+    // Never calls get(), requests item data, repairs ACLs or mutates the store.
+    func inspectScratch(_ slot: String) throws {
+        diagnostic.begin(.input)
+        try PilotStoreRules.validateScratch(slot: slot)
+        try withKeychain { keychain in _ = try find(slot, in: keychain) }
+    }
+
     private func find(_ slot: String, in keychain: SecKeychain) throws -> SecKeychainItem {
         diagnostic.begin(.itemFind)
         var query = PilotStoreRules.query(slot: slot, keychain: keychain)
@@ -91,18 +99,24 @@ import Security
         diagnostic.begin(.persistedACL)
         var access: SecAccess?
         try check(SecKeychainItemCopyAccess(item, &access))
-        guard let access else { throw MacTrustError.unavailable }
+        guard let access else { throw rejectACL(.accessMissing) }
         try validateAccess(access, trusted: trustedApplication())
         return item
     }
 
     private func trustedApplication() throws -> SecTrustedApplication {
         // Signer/installation policy belongs to LocalInstall, not this store.
-        try LocalInstall.validate()
-        guard Bundle.main.bundleURL.path == appPath else { throw MacTrustError.untrustedApplication }
+        do { try LocalInstall.validate() } catch {
+            diagnostic.note(.trustedApplicationIdentity)
+            throw error
+        }
+        guard Bundle.main.bundleURL.path == appPath else {
+            diagnostic.note(.trustedApplicationPath)
+            throw MacTrustError.untrustedApplication
+        }
         var trusted: SecTrustedApplication?
         try check(SecTrustedApplicationCreateFromPath(appPath, &trusted))
-        guard let trusted else { throw MacTrustError.unavailable }
+        guard let trusted else { throw rejectACL(.trustedApplicationMissing) }
         return trusted
     }
 
@@ -143,29 +157,42 @@ import Security
     private func validateAccess(_ access: SecAccess, trusted: SecTrustedApplication) throws {
         var list: CFArray?
         try check(SecAccessCopyACLList(access, &list))
-        guard let acls = list as? [SecACL], !acls.isEmpty else { throw MacTrustError.unavailable }
+        guard let acls = list as? [SecACL] else { throw rejectACL(.listMissing) }
+        guard !acls.isEmpty else { throw rejectACL(.listEmpty) }
         try validateACLs(acls, trusted: trusted)
     }
 
     private func validateACLs(_ acls: [SecACL], trusted: SecTrustedApplication) throws {
         var expected: CFData?
         try check(SecTrustedApplicationCopyData(trusted, &expected))
-        guard let expected, CFDataGetLength(expected) > 0 else { throw MacTrustError.unavailable }
+        guard let expected, CFDataGetLength(expected) > 0 else { throw rejectACL(.expectedApplicationData) }
         var rules: [PilotStoreRules.ACLRule] = []
         for acl in acls {
-            guard let tags = SecACLCopyAuthorizations(acl) as? [String], !tags.isEmpty else { throw MacTrustError.unavailable }
-            // An OS integrity checksum is metadata, not an application grant.
-            if tags == [kSecACLAuthorizationIntegrity as String] { continue }
+            guard let tags = SecACLCopyAuthorizations(acl) as? [String] else { throw rejectACL(.authorizationsMissing) }
+            switch PilotStoreRules.classifyAuthorizations(tags) {
+            case .integrityMetadata: continue // Existing checksum exception, never a grant.
+            case .grants: break
+            case .rejected(let reason):
+                // Partition metadata is identified but NOT accepted on a theory.
+                // Do not copy or expose its description/partition-list payload.
+                throw rejectACL(reason)
+            }
             var applications: CFArray?, description: CFString?
             var selector = SecKeychainPromptSelector(rawValue: 0)
             try check(SecACLCopyContents(acl, &applications, &description, &selector))
-            guard let apps = applications as? [SecTrustedApplication], apps.count == 1 else { throw MacTrustError.unavailable }
+            guard let apps = applications as? [SecTrustedApplication] else { throw rejectACL(.applicationsMissing) }
+            guard apps.count == 1 else { throw rejectACL(.applicationCount) }
             var data: CFData?
             try check(SecTrustedApplicationCopyData(apps[0], &data))
-            guard let data else { throw MacTrustError.unavailable }
+            guard let data else { throw rejectACL(.applicationData) }
             rules.append(.init(authorizations: tags, applications: [data as Data], prompt: selector.rawValue))
         }
-        guard PilotStoreRules.restricted(rules, to: expected as Data) else { throw MacTrustError.unavailable }
+        if let reason = PilotStoreRules.restrictionFailure(rules, to: expected as Data) { throw rejectACL(reason) }
+    }
+
+    private func rejectACL(_ reason: PilotStoreDiagnostic.ACLFailure) -> MacTrustError {
+        diagnostic.note(reason)
+        return .unavailable
     }
 
     private func withKeychain<T>(_ body: (SecKeychain) throws -> T) throws -> T {
@@ -239,12 +266,42 @@ struct PilotStoreDiagnostic {
         case itemDelete = "item-delete"
     }
 
+    // Fixed categories only, never ACL descriptions, trusted-app blobs, partition
+    // lists, raw unknown tags, account identifiers or expected/observed values.
+    enum ACLFailure: String, CaseIterable {
+        case accessMissing = "access-missing"
+        case listMissing = "acl-list-missing"
+        case listEmpty = "acl-list-empty"
+        case trustedApplicationIdentity = "trusted-application-identity"
+        case trustedApplicationPath = "trusted-application-path"
+        case trustedApplicationMissing = "trusted-application-missing"
+        case expectedApplicationData = "expected-application-data"
+        case authorizationsMissing = "authorizations-missing"
+        case integrityMetadata = "integrity-metadata"
+        case partitionMetadata = "partition-metadata"
+        case mixedMetadata = "mixed-metadata-authorizations"
+        case wildcardAuthorization = "wildcard-authorization"
+        case unsupportedAuthorization = "unsupported-authorization"
+        case applicationsMissing = "applications-missing"
+        case applicationCount = "application-count"
+        case applicationData = "application-data"
+        case applicationMismatch = "application-mismatch"
+        case prompt = "prompt-required"
+        case missingRights = "required-rights-missing"
+    }
+
     private(set) var stage: Stage = .input
     private var status: OSStatus?
+    private var aclFailure: ACLFailure?
 
     mutating func begin(_ stage: Stage) {
         self.stage = stage
         status = nil
+        aclFailure = nil
+    }
+
+    mutating func note(_ reason: ACLFailure) {
+        aclFailure = reason
     }
 
     mutating func check(_ status: OSStatus) throws {
@@ -263,7 +320,7 @@ struct PilotStoreDiagnostic {
             code = String(status!)
         default: code = "other" // Never emit arbitrary OSStatus or Error payloads.
         }
-        return stage.rawValue + ":" + code
+        return stage.rawValue + ":" + code + (aclFailure.map { ":" + $0.rawValue } ?? "")
     }
 }
 
@@ -281,15 +338,54 @@ enum PilotStoreRules {
         let prompt: UInt16
     }
 
+    enum AuthorizationKind: Equatable {
+        case grants, integrityMetadata
+        case rejected(PilotStoreDiagnostic.ACLFailure)
+    }
+
+    static func classifyAuthorizations(_ tags: [String]) -> AuthorizationKind {
+        guard !tags.isEmpty else { return .rejected(.authorizationsMissing) }
+        let integrity = kSecACLAuthorizationIntegrity as String
+        let partition = kSecACLAuthorizationPartitionID as String
+        let names = Set(tags)
+        if names.contains(kSecACLAuthorizationAny as String) { return .rejected(.wildcardAuthorization) }
+        guard names.isSubset(of: Set(authorizations + [integrity, partition])) else {
+            return .rejected(.unsupportedAuthorization)
+        }
+        if tags == [integrity] { return .integrityMetadata }
+        if tags == [partition] { return .rejected(.partitionMetadata) }
+        if names.contains(integrity) || names.contains(partition) { return .rejected(.mixedMetadata) }
+        return .grants
+    }
+
     static func restricted(_ rules: [ACLRule], to expected: Data) -> Bool {
-        guard !expected.isEmpty, !rules.isEmpty else { return false }
+        restrictionFailure(rules, to: expected) == nil
+    }
+
+    static func restrictionFailure(_ rules: [ACLRule], to expected: Data) -> PilotStoreDiagnostic.ACLFailure? {
+        guard !expected.isEmpty else { return .expectedApplicationData }
+        guard !rules.isEmpty else { return .missingRights }
         var covered = Set<String>()
         for rule in rules {
-            guard !rule.authorizations.isEmpty, rule.applications == [expected], rule.prompt == 0,
-                  Set(rule.authorizations).isSubset(of: Set(authorizations)) else { return false }
+            switch classifyAuthorizations(rule.authorizations) {
+            case .grants: break
+            case .integrityMetadata: return .integrityMetadata // Not a grant/coverage.
+            case .rejected(let reason): return reason
+            }
+            guard let apps = rule.applications else { return .applicationsMissing }
+            guard apps.count == 1 else { return .applicationCount }
+            guard apps == [expected] else { return .applicationMismatch }
+            guard rule.prompt == 0 else { return .prompt }
             covered.formUnion(rule.authorizations)
         }
-        return covered == Set(authorizations)
+        return covered == Set(authorizations) ? nil : .missingRights
+    }
+
+    static func validateScratch(slot: String) throws {
+        let prefix = "self-check-"
+        guard slot.utf8.count == prefix.utf8.count + 36, slot.hasPrefix(prefix),
+              let id = UUID(uuidString: String(slot.dropFirst(prefix.count))),
+              slot == prefix + id.uuidString.lowercased() else { throw MacTrustError.invalidInput }
     }
 
     static func validate(slot: String, value: Data? = nil) throws {

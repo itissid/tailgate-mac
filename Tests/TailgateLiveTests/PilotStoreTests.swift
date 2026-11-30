@@ -44,6 +44,7 @@ struct PilotStoreTests {
         #expect(query[kSecAttrAccessGroup as String] == nil)
         #expect(query[kSecUseKeychain as String] == nil)
         #expect(query[kSecValueData as String] == nil)
+        #expect(query[kSecReturnData as String] == nil)
     }
 
     @Test func statusesAreRedactedAndNeverBroadenedIntoSuccess() throws {
@@ -119,6 +120,80 @@ struct PilotStoreTests {
         for apps: [Data]? in [nil, [], [Data([4])]] {
             let unpinnedOwner = PilotStoreRules.ACLRule(authorizations: [ownerTag], applications: apps, prompt: 0)
             #expect(!PilotStoreRules.restricted([unpinnedOwner, item], to: expected))
+        }
+    }
+
+    @Test func metadataCategoriesNeverTurnPartitionUnknownOrWildcardRightsIntoGrants() {
+        let integrity = kSecACLAuthorizationIntegrity as String
+        let partition = kSecACLAuthorizationPartitionID as String
+        let wildcard = kSecACLAuthorizationAny as String
+        #expect(PilotStoreRules.classifyAuthorizations([integrity]) == .integrityMetadata)
+        #expect(PilotStoreRules.classifyAuthorizations([partition]) == .rejected(.partitionMetadata))
+        #expect(PilotStoreRules.classifyAuthorizations([]) == .rejected(.authorizationsMissing))
+        #expect(PilotStoreRules.classifyAuthorizations(["unknown-private-tag"]) == .rejected(.unsupportedAuthorization))
+        for metadata in [integrity, partition] {
+            #expect(PilotStoreRules.classifyAuthorizations([metadata, wildcard]) == .rejected(.wildcardAuthorization))
+            #expect(PilotStoreRules.classifyAuthorizations([metadata, "unknown-private-tag"]) == .rejected(.unsupportedAuthorization))
+            #expect(PilotStoreRules.classifyAuthorizations([metadata, metadata]) == .rejected(.mixedMetadata))
+            #expect(PilotStoreRules.classifyAuthorizations([metadata] + PilotStoreRules.authorizations) == .rejected(.mixedMetadata))
+        }
+        #expect(PilotStoreRules.classifyAuthorizations([partition, integrity]) == .rejected(.mixedMetadata))
+        #expect(PilotStoreRules.classifyAuthorizations(PilotStoreRules.authorizations) == .grants)
+    }
+
+    @Test func detailedACLPolicyIsEquivalentToTheOriginalStrictPredicate() {
+        let expected = Data([1, 2, 3])
+        let tags = PilotStoreRules.authorizations
+        // Original predicate retained as an oracle: diagnostics must not broaden it.
+        func original(_ rules: [PilotStoreRules.ACLRule], _ expected: Data) -> Bool {
+            guard !expected.isEmpty, !rules.isEmpty else { return false }
+            var covered = Set<String>()
+            for rule in rules {
+                guard !rule.authorizations.isEmpty, rule.applications == [expected], rule.prompt == 0,
+                      Set(rule.authorizations).isSubset(of: Set(tags)) else { return false }
+                covered.formUnion(rule.authorizations)
+            }
+            return covered == Set(tags)
+        }
+        let good = PilotStoreRules.ACLRule(authorizations: tags, applications: [expected], prompt: 0)
+        let variants = [[], tags, tags + tags, [kSecACLAuthorizationAny as String],
+                        [kSecACLAuthorizationIntegrity as String], [kSecACLAuthorizationPartitionID as String],
+                        ["unknown-private-tag"]] + tags.map { [$0] } + tags.map { missing in tags.filter { $0 != missing } }
+        for authorizations in variants {
+            for apps: [Data]? in [nil, [], [Data()], [Data([4])], [expected], [expected, expected]] {
+                for prompt: UInt16 in [0, 1] {
+                    let rule = PilotStoreRules.ACLRule(authorizations: authorizations, applications: apps, prompt: prompt)
+                    for rules in [[rule], [good, rule], [rule, good]] {
+                        for pin in [Data(), expected] {
+                            #expect(PilotStoreRules.restricted(rules, to: pin) == original(rules, pin))
+                        }
+                    }
+                }
+            }
+        }
+        #expect(PilotStoreRules.restrictionFailure([.init(authorizations: tags, applications: [Data([4])], prompt: 0)], to: expected) == .applicationMismatch)
+        #expect(PilotStoreRules.restrictionFailure([.init(authorizations: tags, applications: [expected], prompt: 1)], to: expected) == .prompt)
+        #expect(PilotStoreRules.restrictionFailure([], to: expected) == .missingRights)
+    }
+
+    @Test func aclDiagnosticsContainOnlyFixedCategoriesAndResetBeforeTheNextOperation() {
+        for reason in PilotStoreDiagnostic.ACLFailure.allCases {
+            var diagnostic = PilotStoreDiagnostic()
+            diagnostic.begin(.persistedACL)
+            diagnostic.note(reason)
+            #expect(diagnostic.suffix == "persisted-acl:unconfirmed:" + reason.rawValue)
+            #expect(diagnostic.suffix.utf8.allSatisfy { (97...122).contains($0) || $0 == 45 || $0 == 58 })
+            diagnostic.begin(.itemRead)
+            #expect(diagnostic.suffix == "item-read:unconfirmed")
+        }
+    }
+
+    @Test func scratchInspectionRequiresAnExactCanonicalReadinessAccount() throws {
+        let id = "01234567-89ab-4cde-8fab-0123456789ab"
+        try PilotStoreRules.validateScratch(slot: "self-check-" + id)
+        for slot in ["", "self-check-", "self-check-*", "self-check-" + id.uppercased(),
+                     "configuration", "lookup-reader", "self-check-" + id + "/suffix", "self-check-" + id + "\n"] {
+            #expect(throws: MacTrustError.invalidInput) { try PilotStoreRules.validateScratch(slot: slot) }
         }
     }
 

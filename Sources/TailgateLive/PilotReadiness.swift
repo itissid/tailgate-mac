@@ -10,6 +10,25 @@ import Foundation
         return run(store: store, diagnostic: { store.diagnostic })
     }
 
+    /// Admin-only diagnostic for an already-known scratch account. No discovery,
+    /// new item, secret read, cleanup, or readiness claim. Keep off agent IPC paths.
+    public static func inspectScratch(slot: String) -> String {
+        do { try PilotStoreRules.validateScratch(slot: slot) } catch { return "scratch-input-not-accepted" }
+        do { try LocalInstall.validate() } catch { return "identity-not-verified" }
+        let store: PilotItems
+        do { store = try PilotItems() } catch { return "store-unavailable" }
+        return inspectScratch(slot: slot, inspect: { try store.inspectScratch($0) }, diagnostic: { store.diagnostic })
+    }
+
+    // Fake-only seam: the production closure invokes the metadata-only method,
+    // never PilotAuthorityStorage.get or the write-capable readiness round trip.
+    static func inspectScratch(slot: String, inspect: (String) throws -> Void,
+                               diagnostic: () -> PilotStoreDiagnostic) -> String {
+        do { try PilotStoreRules.validateScratch(slot: slot) } catch { return "scratch-input-not-accepted" }
+        do { try inspect(slot); return "scratch-acl-verified" }
+        catch { return "scratch-acl-not-confirmed:" + diagnostic().suffix }
+    }
+
     private enum CheckFailure: Error { case mismatch }
 
     // Internal fake-only test seam. The public entry point still validates the

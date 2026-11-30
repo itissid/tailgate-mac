@@ -16,6 +16,7 @@ private struct ReadinessPrivateError: Error, CustomStringConvertible {
     var failAt: Int?
     var failureStage: PilotStoreDiagnostic.Stage?
     var failureStatus: OSStatus?
+    var failureReason: PilotStoreDiagnostic.ACLFailure?
     var failAfterAdd = false
     var corruptRead: Int?
     var readCount = 0
@@ -24,6 +25,7 @@ private struct ReadinessPrivateError: Error, CustomStringConvertible {
 
     private func fail() throws -> Never {
         if let failureStage { diagnostic.begin(failureStage) }
+        if let failureReason { diagnostic.note(failureReason) }
         if let failureStatus { try diagnostic.check(failureStatus) }
         throw ReadinessPrivateError()
     }
@@ -134,6 +136,54 @@ private struct ReadinessPrivateError: Error, CustomStringConvertible {
         store.acceptDuplicate = true
         #expect(run(store) == "dummy-unique-add-not-confirmed")
         #expect(store.values.isEmpty)
+    }
+
+    @Test func persistedACLCategorySurvivesReadinessWithoutRollbackDeletion() {
+        for reason in PilotStoreDiagnostic.ACLFailure.allCases {
+            let store = ReadinessItems()
+            store.failAfterAdd = true
+            store.failureStage = .persistedACL
+            store.failureReason = reason
+            #expect(run(store) == "dummy-add-not-confirmed:persisted-acl:unconfirmed:" + reason.rawValue)
+            #expect(store.operations == ["add"])
+        }
+    }
+
+    @Test func scratchInspectorIsExactReadOnlyAndDoesNotClaimReadiness() {
+        let slot = "self-check-" + UUID().uuidString.lowercased()
+        var calls: [String] = []
+        let result = PilotReadiness.inspectScratch(slot: slot, inspect: { calls.append($0) },
+                                                   diagnostic: { PilotStoreDiagnostic() })
+        #expect(result == "scratch-acl-verified")
+        #expect(calls == [slot])
+    }
+
+    @Test func scratchInspectorRejectsNonScratchInputBeforeAnyAccess() {
+        for slot in ["configuration", "lookup-reader", "self-check-*", "self-check-", ""] {
+            var touched = false
+            let result = PilotReadiness.inspectScratch(slot: slot, inspect: { _ in touched = true },
+                                                       diagnostic: { touched = true; return PilotStoreDiagnostic() })
+            #expect(result == "scratch-input-not-accepted")
+            #expect(!touched)
+        }
+    }
+
+    @Test func scratchInspectorStopsOnDeniedMetadataAndRedactsPayloads() {
+        let slot = "self-check-" + UUID().uuidString.lowercased()
+        for status: OSStatus? in [errSecInteractionNotAllowed, errSecAuthFailed, errSecItemNotFound, nil] {
+            var calls = 0
+            var diagnostic = PilotStoreDiagnostic()
+            let result = PilotReadiness.inspectScratch(slot: slot, inspect: { _ in
+                calls += 1
+                diagnostic.begin(.persistedACL)
+                if let status { try diagnostic.check(status) }
+                diagnostic.note(.partitionMetadata)
+                throw ReadinessPrivateError()
+            }, diagnostic: { diagnostic })
+            let detail = status.map { String($0) } ?? "unconfirmed:partition-metadata"
+            #expect(result == "scratch-acl-not-confirmed:persisted-acl:" + detail)
+            #expect(calls == 1)
+        }
     }
 
     @Test func arbitraryErrorsAndUnknownStatusPayloadsNeverEscape() {
