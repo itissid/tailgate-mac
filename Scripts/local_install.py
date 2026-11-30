@@ -191,8 +191,12 @@ def check_tree(path):
 
 def command(arguments):
     # Disk-backed output, bounded reads; never expose tool diagnostics to callers.
+    args = [str(x) for x in arguments]
+    if '--extract-certificates' in args:
+        i = args.index('--extract-certificates')
+        args[i:i + 2] = ['--extract-certificates=' + args[i + 1]]
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        result = subprocess.run(['/usr/bin/codesign'] + [str(x) for x in arguments],
+        result = subprocess.run(['/usr/bin/codesign'] + args,
                                 stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                 env=safe_environment(), cwd='/', timeout=15, check=False)
         require(result.returncode == 0)

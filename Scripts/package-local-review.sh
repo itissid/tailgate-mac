@@ -53,7 +53,7 @@ def ordinary_caller():
     require(os.getuid() != 0 and os.getuid() == os.geteuid() and os.getgid() == os.getegid())
     require(not any(name in os.environ for name in ('SUDO_UID', 'SUDO_USER', 'SUDO_COMMAND')))
 
-def no_acl(path, fd=None):
+def no_acl(path, fd=None, deny_only=False):
     if sys.platform != 'darwin':
         return
     libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
@@ -74,11 +74,21 @@ def no_acl(path, fd=None):
     try:
         entry = ctypes.c_void_p()
         ctypes.set_errno(0)
-        require(libc.acl_get_entry(acl, 0, ctypes.byref(entry)) == -1 and ctypes.get_errno() == errno.EINVAL)
+        index = 0
+        while True:
+            ctypes.set_errno(0)
+            rc = libc.acl_get_entry(acl, index, ctypes.byref(entry))
+            if rc == -1:
+                require(ctypes.get_errno() == errno.EINVAL)
+                break
+            tag = ctypes.c_int()
+            libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            require(rc == 0 and deny_only and libc.acl_get_tag_type(entry, ctypes.byref(tag)) == 0 and tag.value == 2)
+            index = -1
     finally:
         libc.acl_free(acl)
 
-def protected(path, *, directory=False, private=True):
+def protected(path, *, directory=False, private=True, signer_db=False):
     path = Path(path)
     require(path.is_absolute() and '..' not in path.parts and str(path) == str(path.resolve()))
     # Never accept privileged deployment/configuration inputs, even when readable.
@@ -87,12 +97,18 @@ def protected(path, *, directory=False, private=True):
     for part in [path] + list(path.parents):
         s = os.lstat(part)
         require(not stat.S_ISLNK(s.st_mode) and s.st_uid in (0, os.getuid()))
-        no_acl(part)
+        if signer_db:
+            require(path == Path(pwd.getpwuid(os.getuid()).pw_dir) / 'Library/Keychains/Tailgate Signing.keychain-db')
+            no_acl(part, deny_only=True)
+        else:
+            no_acl(part)
         sticky = part == Path('/private/tmp') and s.st_uid == 0 and s.st_mode & stat.S_ISVTX
         require(not s.st_mode & 0o022 or sticky)
     s = os.lstat(path)
     require(stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode))
     require(s.st_uid == os.getuid() and (not private or not s.st_mode & 0o077))
+    if signer_db:
+        require(s.st_nlink == 1)
     return path
 
 def read_file(path, limit, *, private=True):
@@ -428,7 +444,10 @@ def sign_or_verify(a):
         if a.sign:
             # This path is fixed, never inferred from environment/search-list/default identity.
             keychain = Path(pwd.getpwuid(os.getuid()).pw_dir) / 'Library/Keychains/Tailgate Signing.keychain-db'
-            protected(keychain)  # metadata only; codesign alone may access the explicit key.
+            # Normal Apple Keychain databases can be mode 0644 beneath a non-writable
+            # account home. Check ownership, every component, link count and mutation
+            # permissions; we never read database bytes or change its mode or its ACLs.
+            protected(keychain, private=False, signer_db=True)
             # Cross-check that staging did not smuggle a certificate-backed signature.
             rc, out, err = command(['/usr/bin/codesign', '--display', '--verbose=4', app], cwd=work, accepted=(0, 1))
             if rc == 0:
