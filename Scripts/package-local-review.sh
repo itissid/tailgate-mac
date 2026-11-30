@@ -233,6 +233,10 @@ def command(args, *, cwd, timeout=120, accepted=(0,)):
            'TMPDIR': str(cwd) + '/', 'LANG': 'C', 'LC_ALL': 'C',
            'DEVELOPER_DIR': '/Library/Developer/CommandLineTools'}
     args = [str(x) for x in args]
+    # Only the fixed signing invocation needs the account context to resolve its
+    # existing identity. Never inherit HOME; keep the explicit DB and leaf pin.
+    if args[:3] == ['/usr/bin/codesign', '--force', '--sign']:
+        env['HOME'] = pwd.getpwuid(os.getuid()).pw_dir
     # Darwin getopt optional arguments must be attached to the long option.
     # Keep the internal call convention stable for offline packaging fixtures.
     if '--extract-certificates' in args:

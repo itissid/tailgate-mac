@@ -63,6 +63,21 @@ class LocalReviewPackageTests(unittest.TestCase):
         self.signer_args = ['--identity', self.identity, '--certificate', str(self.cert),
                             '--certificate-sha256', self.cert_hash]
 
+    def test_only_absolute_codesign_signing_uses_account_home(self):
+        home = '/account-home'
+        with mock.patch.dict(os.environ, {'HOME': '/not-the-account', 'UNRELATED_KEY': 'fixture'}), \
+                mock.patch.object(package.pwd, 'getpwuid', return_value=types.SimpleNamespace(pw_dir=home)), \
+                mock.patch.object(package.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0)) as run:
+            for cmd, expected in [(['/usr/bin/codesign', '--force', '--sign', self.identity], home),
+                                  (['codesign', '--force', '--sign', self.identity], str(self.root)),
+                                  (['/usr/bin/codesign', '--verify', 'app'], str(self.root)),
+                                  (['/usr/bin/swift', '--version'], str(self.root))]:
+                package.command(cmd, cwd=self.root)
+                env = run.call_args.kwargs['env']
+                self.assertEqual(env['HOME'], expected)
+                self.assertEqual(env['TMPDIR'], str(self.root) + '/')
+                self.assertNotIn('UNRELATED_KEY', env)
+
     def make_archive(self, changes=None, extra=None, commit=None, omit=()):
         files = {'Package.swift': (ROOT / 'Package.swift').read_bytes(),
                  'Sources/TailgateReview/App.swift': b'// synthetic reviewed source\n',
