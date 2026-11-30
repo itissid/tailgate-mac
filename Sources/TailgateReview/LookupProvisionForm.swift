@@ -19,7 +19,7 @@ import TailgateLive
                     defer { clientID = ""; secret = "" }
                     do {
                         let config = try LookupConfiguration(tailnet: tailnet, clientID: clientID, secret: secret)
-                        try MacTrust().store(slot: "lookup-reader", value: config.encoded())
+                        try DeviceLookupController.provision(config)
                         result = "Lookup reader saved. No query was sent."
                     } catch { result = "Reader not saved. Verify the signed app and inputs; an existing reader cannot be overwritten." }
                 }.disabled(tailnet.isEmpty || clientID.isEmpty || secret.isEmpty)

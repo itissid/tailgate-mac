@@ -2,7 +2,9 @@
 
 `Scripts/package-local-review.sh` packages the **real `TailgateReview` executable**, not the synthetic Keychain probe. Its stable local identity is **`dev.tailgate.local-review`**, its bundle is `TailgateLocalReview.app`, and its display name is **Tailgate Local Review**. Command Line Tools are sufficient; this path needs neither paid Apple membership nor full Xcode, provisioning, notarization or a timestamp service.
 
-This is **not a Developer ID release mode**. There is no team setting, provisioning profile, entitlement blob, private Keychain access group or installation step. The script generates a minimal local Info.plist rather than copying the production release plist. It does not modify `LiveController`, `MacTrust` or the UI. The offline fixture/review workflow remains in the executable; live windows remain present but their production controller must fail closed. `MacTrust` requires the different `dev.tailgate.mac` identifier, team, profile, Developer ID signature and root-owned `/Applications` deployment **before credential access**. A local signature cannot satisfy that contract. Do not enter real credentials into a review build or mistake offline Touch ID simulation approval for authorization of a live operation.
+This is **not a Developer ID release mode**. There is no team setting, provisioning profile, entitlement blob, private Keychain access group or installation step in the packager. It generates a minimal local Info.plist rather than copying the production release plist. The executable includes offline review **and an opt-in local live pilot**, which requires the separate independently pinned installation below. Packaging does not provision that authority. The stable record/output field **`live_enabled: false` means this packaging operation has not installed/provisioned live authority**, not that the bundled code has no local-pilot capability. Its format and meaning as a packaging result remain compatible.
+
+Production `MacTrust` still requires the different `dev.tailgate.mac` identifier, team, profile, Developer ID signature and root-owned `/Applications` deployment **before credential access**. A local signature cannot satisfy that contract; the local pilot uses a separate trust authority and credential namespace. Do not enter credentials into an uninstalled/unpinned copy or mistake offline Touch ID simulation approval for authorization of a live operation. Follow the [local live pilot guide](local-live-pilot.md) only after an independently approved installation.
 
 ## Trust boundary and prerequisites
 
@@ -90,6 +92,36 @@ Use the retained **signed**, not stage, tree pin and the same independently revi
 
 Verification accepts no output or source options, performs no build or signing, and never opens/selects the dedicated keychain. It validates a private copy and rechecks the original. It requires the signed manifest's signer/DR to match the explicit public inputs and verifies the full binary and package pin. No mode installs or launches anything. A new process that needs a key operation always requires a fresh explicit `--sign` invocation.
 
+## 4. Install or update the independently approved local pilot
+
+Only the human operator runs this command, using the **signed tree pin retained independently** and the independently approved SHA-256 of the exact public DER certificate. Run the separately reviewed installer together with its adjacent reviewed `package-local-review.sh`; neither script is loaded from the artifact. There is no signing, keychain access, credential use, app launch or live API call in installation:
+
+```sh
+/usr/bin/python3 -I -B Scripts/install-local-pilot.py \
+  --artifact /private/path/review/signed-one \
+  --artifact-sha256 RETAINED_SIGNED_TREE_SHA256 \
+  --certificate /private/path/review/public.der \
+  --certificate-sha256 REVIEWED_PUBLIC_CERTIFICATE_SHA256 \
+  --quiescent
+```
+
+`--quiescent` acknowledges that the app, local CLI clients and background launchers/jobs are stopped and will remain stopped throughout deployment. The installer additionally refuses running `TailgateReview` processes, before deployment and again around retirement/publication. It never kills processes. Process enumeration is not a launch-prevention mechanism: no other process may launch the app during this operation. Use the ordinary logged-in console account, never sudo. Account-database home is used; `$HOME` cannot redirect installation. There are no destination, alternate identity, adoption, launch or rollback options.
+
+The fixed destinations are:
+
+- `~/Applications/Tailgate Local Review.app` (`dev.tailgate.local-review`).
+- `~/Library/Application Support/TailgateLocal/install-pin.json`, in an account-owned **0700** directory, with an account-owned single-link **0600** pin file. The exact schema is `{"version":1,"certificate_sha256":"<64 hex>","cdhash":"<40 hex>"}`.
+
+The certificate SHA-256 must match the operator's public DER **before** a leaf requirement can be constructed. The signed package tree must match the explicit artifact SHA-256. Strict all-architecture codesign verification checks both app and executable against the exact approved leaf (one certificate, no extra chain), fixed identifier/designated requirement, matching CDHashes, hardened non-ad-hoc code, no team, no entitlement blob (even an empty entitlement plist is rejected), and the closed bundle layout with no provisioning profile. Only the CDHash is obtained from the verified code; the trusted certificate is never selected from the binary. An externally approved new artifact pin is required for every update.
+
+For an update, both the old app and old independent pin must exist. The existing app must verify against that pin, the **same previously approved signer**, and the fixed identifier. A changed signer, mismatched CDHash, unpinned app, orphan pin, unsafe permissions, linked paths, writable ancestors, granting ACLs or unexpected bundle files cause refusal; there is no automatic adoption or signer rotation. Normal macOS deny-only home ACLs are permitted. Files are bounded, single-link and checked with no-follow reads. Missing destination directories are created without changing existing permissions. A private `.install-lock` prevents cooperating installers from overlapping; an existing lock is never removed by another invocation.
+
+Publication uses exclusive no-replace renames and **retains** a private `~/Applications/.tailgate-pilot-recovery-…` directory. On an update it contains `previous.app` and `previous-pin.json` after those entries have been retired, plus the selected package record and deployment evidence. On failure, the previous app/pin are either still at their original paths or retained there; selected/new files are not deleted or overwritten to hide an incomplete installation. JSON `recovery_directory` identifies that evidence. Do not blindly rerun a failed install or remove a stale lock: inspect the original destinations and recovery directory in the trusted operator context first. App and pin publication is not one atomic filesystem transaction, and power-loss durability is not guaranteed; a gap or mismatched pair must fail closed. The installer does not automatically restore an older app.
+
+No OAuth configuration, journal, Keychain or other existing state is reset, migrated or deleted. Recovery material is solely for **installer-failure recovery**, not a feature for rolling back live policy writes, clearing an unresolved intent or bypassing journal protections. Even successful `installed-local-pilot` output establishes deployment only, not credential usability, Touch ID, network permissions or a live-write acceptance result. Keep recovery material private; retain/delete it only through a separately reviewed operator action.
+
+This is a same-account pilot, not administrator isolation. A malicious or concurrent same-UID process can replace the app/pin, interfere with path validation, bypass the cooperative lock or race launches. The operator must keep agents and other mutators away from deployment and pin custody. Protected paths, ACL checks and content pins do not make an agent running as that account untrusted-safe.
+
 ## Reproduction, checks and limits
 
 This makes the **procedure and provenance reproducible**, not a bit-for-bit reproducible compiler/signature claim. Retain the exact archive/pins, script revision, manifest pin, CLT/SDK/macOS versions and architecture. Fresh Swift builds can embed different private paths or compiler metadata, and signatures can differ. Do not expect a rebuild to inherit a previous artifact pin: review, stage and verify each new artifact. A same-signer DR does not prove Keychain continuity or grant a production unlock.
@@ -100,9 +132,12 @@ Offline boundary tests:
 
 ```sh
 /usr/bin/python3 -B -m unittest discover -s Tests/Privacy -p test_local_review_package.py -v
+/usr/bin/python3 -B -m unittest discover -s Tests/Privacy -p test_local_pilot_install.py -v
 /bin/sh -n Scripts/package-local-review.sh
 ```
 
 Tests use synthetic archives and structural Mach-O fixtures with **mocked** compiler, x509 and signing responses. They test mode separation, privileged-caller refusal, no-tool early rejection, source/manifest/certificate/artifact pins, protected paths, no keychain discovery, signer/DR/entitlement mismatch, tampering, post-sign immutable-payload checks and publication refusal. They never access a real keychain, key, trust configuration or credential; they never build or launch the app. These tests cannot establish actual CLT build compatibility, certificate usability, real signature/DR encoding, Gatekeeper acceptance, offline UI rendering/Touch ID behavior or MacTrust runtime denial. Those require separate human-controlled acceptance. Packaging alone must not be reported as any of those passes. The app is visually unverified by these checks.
 
-No mode offers Developer ID, provisioning, live enablement, installation, app launch, trust changes or notarization. Use the separate reviewed production process for production releases; do not convert a local review artifact into one by copying it into `/Applications`.
+Installer tests use only synthetic bundles and a synthetic account home, with mocked x509/codesign/process output. They cover external pins, signer/id/entitlement/profile rejection, no-follow paths, private pin schema, quiescence, prior-install verification, unrelated-state preservation and failures at every publication rename and final verification. The Darwin exclusive-rename primitive is exercised only on ordinary temporary fixture files. They do not install or launch real code, use keys, access credentials, or establish actual code-signature/OS compatibility. A real signed deployment and live acceptance remain separately operator-controlled and unverified by these tests.
+
+No **packaging** mode offers Developer ID, pilot installation/provisioning, app launch, trust-store changes or notarization. The separate installer above provisions only the explicitly approved local pilot. Use the separate reviewed production process for production releases; do not convert a local review artifact into one by copying it into `/Applications`.

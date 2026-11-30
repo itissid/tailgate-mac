@@ -2,6 +2,7 @@ import AppKit
 import LocalAuthentication
 import SwiftUI
 import TailgateCore
+import TailgateLive
 
 @MainActor private struct TouchIDOnly: ReviewGate {
     func confirm(_ review: Review) async -> Bool {
@@ -106,6 +107,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 @main struct TailgateApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    init() {
+        if Array(CommandLine.arguments.dropFirst()) == ["--check-local-install"] {
+            let status = PilotReadiness.run()
+            FileHandle.standardOutput.write(Data(("{\"version\":1,\"status\":\"" + status + "\"}\n").utf8))
+            exit(status == "ready" ? 0 : 2)
+        }
+    }
     var body: some Scene {
         Window(LookupRuntime.isLookup ? "Tailgate — device lookup" : (SubmissionRuntime.isSubmission ? "Tailgate — agent request" : "Tailgate — offline review"), id: "review") {
             if LookupRuntime.isLookup { LookupWindow() }

@@ -1,0 +1,14 @@
+#!/usr/bin/python3 -I
+"""Local-review-only submit; same-UID deployment integrity is assumed, not enforced."""
+import importlib.util
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+path = Path(__file__).resolve().with_name('local_install.py')
+spec = importlib.util.spec_from_file_location('tailgate_local_install', path)
+local_install = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(local_install)
+
+if __name__ == '__main__':
+    sys.exit(local_install.run('submit'))

@@ -3,7 +3,7 @@ import Foundation
 import TailgateCore
 
 public enum LiveFailure: String, LocalizedError {
-    case untrusted = "Live mode requires the installed, verified release app and its private Keychain group."
+    case untrusted = "Live mode requires the verified installed release or the certificate- and build-pinned local pilot app."
     case settings = "Configuration is missing, invalid, already provisioned, or inaccessible. Use separate, narrowly scoped reader and writer clients."
     case busy = "Another operation is in progress."
     case blocked = "An unresolved write or an unavailable journal blocks new writes. Use read-only reconciliation."
@@ -72,14 +72,14 @@ private struct Receipt: Codable {
 }
 
 /// The CLI does not depend on this module. Production construction has no source of
-/// authority except MacTrust. Injected doubles are internal to offline test builds.
+/// authority except the verifier selected for this signed bundle. Test doubles are internal.
 @MainActor public final class LiveController {
     private let trust: LocalTrust, makeAPI: (String) throws -> LiveAPI
     private let clock: () -> ContinuousClock.Instant
     private var generation = UUID(), busy = false
     private var pending: Prepared?
     public convenience init() throws {
-        do { self.init(trust: try MacTrust(), makeAPI: { try TailnetAPI(tailnet: $0) }, clock: { .now }) }
+        do { self.init(trust: try AuthoritySelector.open(), makeAPI: { try TailnetAPI(tailnet: $0) }, clock: { .now }) }
         catch { throw LiveFailure.untrusted }
     }
     init(trust: LocalTrust, makeAPI: @escaping (String) throws -> LiveAPI, clock: @escaping () -> ContinuousClock.Instant) {
@@ -100,6 +100,15 @@ private struct Receipt: Codable {
         let c = Configuration(tailnet: tailnet, vm: vm, source: source, nodeKey: nodeKey, readID: readClientID, readSecret: readSecret, writeID: writeClientID, writeSecret: writeSecret)
         do { try c.validate(); try trust.store(slot: "configuration", value: JSONEncoder().encode(c)) }
         catch { throw LiveFailure.settings }
+    }
+    /// Generate a proposal from operator-provisioned selectors. No HTTP, signature, or policy mutation.
+    public func exampleProposal() throws -> Data {
+        let (c, _, _) = try context()
+        let tag = "tag:workload-pilot-" + UUID().uuidString.lowercased().prefix(8)
+        let grant: [String: Any] = ["src":c.source, "dst":tag, "protocol":"tcp", "ports":[443]]
+        let tests: [String: Any] = ["src":c.source, "dst":tag, "protocol":"tcp", "allow":[443], "deny":[22,80]]
+        let value: [String: Any] = ["version":1, "vm":c.vm, "mode":"browser", "tag":tag, "grants":[grant], "tests":[tests]]
+        return try JSONSerialization.data(withJSONObject:value, options:[.sortedKeys,.prettyPrinted,.withoutEscapingSlashes])
     }
     private func context() throws -> (Configuration, LiveAPI, String) {
         do {

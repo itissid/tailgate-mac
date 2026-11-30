@@ -1,5 +1,5 @@
 #!/bin/sh
-# Explicit operator-only local review packaging. Never install or enable live trust.
+# Explicit operator-only local review packaging. Never install/provision local trust.
 set -eu
 umask 077
 exec /usr/bin/python3 -I -B - "$@" <<'PY'
@@ -151,7 +151,7 @@ def invocation(argv):
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             self.exit(2, 'Rejected: explicit local-review arguments required; see --help.\n')
-    p = Parser(description='Operator-only, no-install local TailgateReview packaging; never enables live trust.')
+    p = Parser(description='Operator-only local TailgateReview packaging; does not install/provision pilot trust.')
     mode = p.add_mutually_exclusive_group(required=True)
     for name in ('stage', 'sign', 'verify'):
         mode.add_argument('--' + name, action='store_true')
@@ -216,8 +216,14 @@ def command(args, *, cwd, timeout=120, accepted=(0,)):
     env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': str(cwd),
            'TMPDIR': str(cwd) + '/', 'LANG': 'C', 'LC_ALL': 'C',
            'DEVELOPER_DIR': '/Library/Developer/CommandLineTools'}
+    args = [str(x) for x in args]
+    # Darwin getopt optional arguments must be attached to the long option.
+    # Keep the internal call convention stable for offline packaging fixtures.
+    if '--extract-certificates' in args:
+        index = args.index('--extract-certificates')
+        args[index:index + 2] = ['--extract-certificates=' + args[index + 1]]
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        run = subprocess.run([str(x) for x in args], cwd=cwd, env=env,
+        run = subprocess.run(args, cwd=cwd, env=env,
                              stdin=subprocess.DEVNULL, stdout=out, stderr=err, timeout=timeout, check=False)
         require(run.returncode in accepted)
         out.seek(0); err.seek(0)

@@ -86,6 +86,14 @@ import UniformTypeIdentifiers
         proposal = value
     }
 
+    func loadPilotExample() {
+        guard !busy, isConfigured, let controller else { return }
+        do {
+            editProposal(String(decoding: try controller.exampleProposal(), as: UTF8.self))
+            status = "Draft only: your existing source tag → a fresh pilot tag, TCP 443; deny tests on 22 and 80. No request has been sent."
+        } catch { status = safeMessage(error, fallback: "Could not create a pilot example for this configuration.") }
+    }
+
     func importHandoff() {
         guard !busy else { return }
         invalidateReview()
@@ -221,7 +229,16 @@ import UniformTypeIdentifiers
                 let receipt = try await controller.execute(approved)
                 guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
                 // The controller's receipt contract is sanitized status only.
-                self.status = receipt
+                self.status = receipt + " Independently reading back the current policy…"
+                // Safe to read after a confirmed write. A failed read is not evidence the write failed.
+                do {
+                    let readback = try await controller.reconcile()
+                    guard self.epoch == currentEpoch, !Task.isCancelled else { return }
+                    self.status = receipt + " Read-back: " + readback
+                } catch {
+                    guard self.epoch == currentEpoch, !Task.isCancelled else { return }
+                    self.status = receipt + " Independent read-back unavailable. Use the read-only recovery button; do not resend."
+                }
             } catch {
                 guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
                 self.status = self.safeMessage(error, fallback: "The operation was not confirmed. This approval cannot be reused. Use the read-only recovery check before proposing another write.")
@@ -345,7 +362,12 @@ import UniformTypeIdentifiers
                 VStack(alignment: .leading, spacing: 12) {
                     configuration
                     LookupProvisionForm().disabled(model.busy)
-                    Text("Untrusted proposal JSON").font(.headline)
+                    HStack {
+                        Text("Proposal JSON").font(.headline)
+                        Spacer()
+                        Button("Use a real-tag pilot example") { model.loadPilotExample() }
+                            .disabled(model.busy || !model.isConfigured)
+                    }
                     Text("Paste data only. Preparing checks the current policy and candidate; it does not authorize a write.")
                         .font(.callout).foregroundStyle(.secondary)
                     TextEditor(text: Binding(get: { model.proposal }, set: { model.editProposal($0) }))
@@ -376,7 +398,7 @@ import UniformTypeIdentifiers
     private var configuration: some View {
         DisclosureGroup("Private setup — provision policy clients once", isExpanded: $model.setupExpanded) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Enter values obtained independently of the agent. Leave this section alone to use previously saved setup. No credentials go to the proposal, clipboard, logs, or repository.")
+                Text("Use a test tailnet and an existing source tag. Enter two different OAuth clients obtained from your admin console. Save once, then choose Use a real-tag pilot example. Do not share these fields with an agent. Nothing is written to Tailscale during setup.")
                     .font(.callout).foregroundStyle(.secondary)
                 LabeledContent("Tailnet ID") { TextField("Exact tailnet ID; not the default alias", text: $model.tailnet) }
                 LabeledContent("Intended VM label") { TextField("Locally trusted VM label", text: $model.vm) }

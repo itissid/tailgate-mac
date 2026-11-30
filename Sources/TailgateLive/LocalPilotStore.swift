@@ -1,0 +1,354 @@
+import Darwin
+import Foundation
+import Security
+
+/// Intentionally uses only the existing login *file* Keychain, never the signing
+/// Keychain, a default/search-list store, or the Data Protection Keychain.
+/// Callers must restrict writes to explicit user provisioning/authority actions.
+/// A locked store fails without UI; the user can unlock it in macOS and retry.
+@available(macOS, deprecated: 10.10, message: "Intentional legacy file-Keychain pilot; no permissive fallback.")
+@MainActor final class PilotItems {
+    private let path: String
+    private let appPath: String
+
+    init() throws {
+        try LocalInstall.validate()
+        appPath = Bundle.main.bundleURL.path
+        path = try PilotStoreRules.loginPath(home: Self.accountHome())
+        // No Keychain open, unlock, cache, item access or provisioning here.
+    }
+
+    func add(_ slot: String, _ value: Data) throws {
+        try PilotStoreRules.validate(slot: slot, value: value)
+        try withKeychain { keychain in
+            let access = try restrictedAccess()
+            var query = PilotStoreRules.query(slot: slot, keychain: keychain)
+            query.removeValue(forKey: kSecMatchSearchList as String)
+            query[kSecUseKeychain as String] = keychain
+            query[kSecAttrAccess as String] = access
+            query[kSecValueData as String] = value
+            try PilotStoreRules.check(SecItemAdd(query as CFDictionary, nil))
+            _ = try find(slot, in: keychain) // Verify the persisted ACL without reading the secret.
+            // No upsert, ACL repair, or rollback deletion on a failed add.
+        }
+    }
+
+    func get(_ slot: String) throws -> Data {
+        try PilotStoreRules.validate(slot: slot)
+        return try withKeychain { keychain in
+            let item = try find(slot, in: keychain)
+            var length: UInt32 = 0
+            var bytes: UnsafeMutableRawPointer?
+            try PilotStoreRules.check(SecKeychainItemCopyAttributesAndData(item, nil, nil, nil, &length, &bytes))
+            defer { SecKeychainItemFreeAttributesAndData(nil, bytes) }
+            guard length > 0, length <= PilotStoreRules.maximumValueSize, let bytes else { throw MacTrustError.unavailable }
+            return Data(bytes: bytes, count: Int(length))
+        }
+    }
+
+    func replace(_ slot: String, _ value: Data) throws {
+        try PilotStoreRules.validate(slot: slot, value: value)
+        try withKeychain { keychain in
+            let item = try find(slot, in: keychain)
+            try value.withUnsafeBytes { bytes in
+                try PilotStoreRules.check(SecKeychainItemModifyAttributesAndData(item, nil, UInt32(bytes.count), bytes.baseAddress))
+            }
+        }
+    }
+
+    func delete(_ slot: String) throws {
+        try PilotStoreRules.validate(slot: slot)
+        try withKeychain { keychain in
+            try PilotStoreRules.check(SecKeychainItemDelete(try find(slot, in: keychain)))
+        }
+    }
+
+    private func find(_ slot: String, in keychain: SecKeychain) throws -> SecKeychainItem {
+        var query = PilotStoreRules.query(slot: slot, keychain: keychain)
+        query[kSecReturnRef as String] = true
+        // Refuse ambiguous matches instead of selecting an arbitrary first item.
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        try PilotStoreRules.check(SecItemCopyMatching(query as CFDictionary, &result))
+        guard let matches = result as? [SecKeychainItem], matches.count == 1 else { throw MacTrustError.unavailable }
+        let item = matches[0]
+        var actual: SecKeychain?
+        try PilotStoreRules.check(SecKeychainItemCopyKeychain(item, &actual))
+        guard let actual, try keychainPath(actual) == path else { throw MacTrustError.unavailable }
+        var access: SecAccess?
+        try PilotStoreRules.check(SecKeychainItemCopyAccess(item, &access))
+        guard let access else { throw MacTrustError.unavailable }
+        try validateAccess(access, trusted: trustedApplication())
+        return item
+    }
+
+    private func trustedApplication() throws -> SecTrustedApplication {
+        // Signer/installation policy belongs to LocalInstall, not this store.
+        try LocalInstall.validate()
+        guard Bundle.main.bundleURL.path == appPath else { throw MacTrustError.untrustedApplication }
+        var trusted: SecTrustedApplication?
+        try PilotStoreRules.check(SecTrustedApplicationCreateFromPath(appPath, &trusted))
+        guard let trusted else { throw MacTrustError.unavailable }
+        return trusted
+    }
+
+    private func restrictedAccess() throws -> SecAccess {
+        let trusted = try trustedApplication()
+        var access: SecAccess?
+        try PilotStoreRules.check(SecAccessCreate("Tailgate local pilot" as CFString, [trusted] as CFArray, &access))
+        guard let access else { throw MacTrustError.unavailable }
+        var existing: CFArray?
+        try PilotStoreRules.check(SecAccessCopyACLList(access, &existing))
+        guard let defaults = existing as? [SecACL] else { throw MacTrustError.unavailable }
+        // Pin the owner in place: removing it makes Security synthesize a
+        // non-simple owner on persistence. Remove all other OS-dependent defaults,
+        // including the permissive encryption rule; keep no default data grant.
+        var owner: SecACL?
+        for entry in defaults {
+            if SecACLCopyAuthorizations(entry) as? [String] == [kSecACLAuthorizationChangeACL as String] {
+                guard owner == nil else { throw MacTrustError.unavailable }
+                try PilotStoreRules.check(SecACLSetContents(entry, [trusted] as CFArray, "Tailgate local pilot" as CFString, []))
+                owner = entry
+            } else {
+                try PilotStoreRules.check(SecACLRemove(entry))
+            }
+        }
+        guard let owner else { throw MacTrustError.unavailable }
+        var acl: SecACL?
+        try PilotStoreRules.check(SecACLCreateWithSimpleContents(access, [trusted] as CFArray,
+            "Tailgate local pilot" as CFString, [], &acl))
+        guard let acl else { throw MacTrustError.unavailable }
+        let itemRights = PilotStoreRules.authorizations.filter { $0 != kSecACLAuthorizationChangeACL as String }
+        try PilotStoreRules.check(SecACLUpdateAuthorizations(acl, itemRights as CFArray))
+        // Removed defaults remain as tombstones in the in-memory list. Check the
+        // live entries here; find() checks the entire persisted ACL after add.
+        try validateACLs([owner, acl], trusted: trusted)
+        return access
+    }
+
+    private func validateAccess(_ access: SecAccess, trusted: SecTrustedApplication) throws {
+        var list: CFArray?
+        try PilotStoreRules.check(SecAccessCopyACLList(access, &list))
+        guard let acls = list as? [SecACL], !acls.isEmpty else { throw MacTrustError.unavailable }
+        try validateACLs(acls, trusted: trusted)
+    }
+
+    private func validateACLs(_ acls: [SecACL], trusted: SecTrustedApplication) throws {
+        var expected: CFData?
+        try PilotStoreRules.check(SecTrustedApplicationCopyData(trusted, &expected))
+        guard let expected, CFDataGetLength(expected) > 0 else { throw MacTrustError.unavailable }
+        var rules: [PilotStoreRules.ACLRule] = []
+        for acl in acls {
+            guard let tags = SecACLCopyAuthorizations(acl) as? [String], !tags.isEmpty else { throw MacTrustError.unavailable }
+            // An OS integrity checksum is metadata, not an application grant.
+            if tags == [kSecACLAuthorizationIntegrity as String] { continue }
+            var applications: CFArray?, description: CFString?
+            var selector = SecKeychainPromptSelector(rawValue: 0)
+            try PilotStoreRules.check(SecACLCopyContents(acl, &applications, &description, &selector))
+            guard let apps = applications as? [SecTrustedApplication], apps.count == 1 else { throw MacTrustError.unavailable }
+            var data: CFData?
+            try PilotStoreRules.check(SecTrustedApplicationCopyData(apps[0], &data))
+            guard let data else { throw MacTrustError.unavailable }
+            rules.append(.init(authorizations: tags, applications: [data as Data], prompt: selector.rawValue))
+        }
+        guard PilotStoreRules.restricted(rules, to: expected as Data) else { throw MacTrustError.unavailable }
+    }
+
+    private func withKeychain<T>(_ body: (SecKeychain) throws -> T) throws -> T {
+        try LocalInstall.validate()
+        // The legacy APIs below do not all accept a per-call UI flag. Suppress
+        // interaction for this synchronous MainActor scope and restore the prior
+        // process setting. No password is collected or passed to an unlock API.
+        var allowed = DarwinBoolean(false)
+        try PilotStoreRules.check(SecKeychainGetUserInteractionAllowed(&allowed))
+        try PilotStoreRules.check(SecKeychainSetUserInteractionAllowed(false))
+        defer { _ = SecKeychainSetUserInteractionAllowed(allowed.boolValue) }
+        let lease = try PilotLoginFile(path: path)
+        defer { lease.closeFiles() }
+        var keychain: SecKeychain?
+        try PilotStoreRules.check(SecKeychainOpen(path, &keychain))
+        guard let keychain, try keychainPath(keychain) == path else { throw MacTrustError.unavailable }
+        try lease.revalidate()
+        let result = try body(keychain)
+        try lease.revalidate(allowDatabaseReplacement: true)
+        return result
+    }
+
+    private func keychainPath(_ keychain: SecKeychain) throws -> String {
+        var bytes = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+        var size = UInt32(bytes.count)
+        try PilotStoreRules.check(SecKeychainGetPath(keychain, &size, &bytes))
+        guard size > 0, size < bytes.count, bytes[Int(size)] == 0 else { throw MacTrustError.unavailable }
+        return String(cString: bytes)
+    }
+
+    private static func accountHome() throws -> String {
+        let uid = getuid()
+        guard uid != 0, uid == geteuid(), getgid() == getegid() else { throw MacTrustError.unavailable }
+        var record = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: 65_536)
+        return try buffer.withUnsafeMutableBufferPointer { bytes in
+            guard getpwuid_r(uid, &record, bytes.baseAddress, bytes.count, &result) == 0,
+                  result != nil, record.pw_uid == uid, let home = record.pw_dir else { throw MacTrustError.unavailable }
+            return String(cString: home)
+        }
+    }
+}
+
+/// Pure policy shared with fake-only tests; never performs a Keychain operation.
+enum PilotStoreRules {
+    static let service = "dev.tailgate.local-review.pilot.v1"
+    static let maximumValueSize = 1_048_576
+    static let authorizations: [String] = [kSecACLAuthorizationDecrypt, kSecACLAuthorizationDelete,
+        kSecACLAuthorizationKeychainItemRead, kSecACLAuthorizationKeychainItemModify,
+        kSecACLAuthorizationKeychainItemDelete, kSecACLAuthorizationChangeACL].map { $0 as String }
+
+    struct ACLRule {
+        let authorizations: [String]
+        let applications: [Data]?
+        let prompt: UInt16
+    }
+
+    static func restricted(_ rules: [ACLRule], to expected: Data) -> Bool {
+        guard !expected.isEmpty, !rules.isEmpty else { return false }
+        var covered = Set<String>()
+        for rule in rules {
+            guard !rule.authorizations.isEmpty, rule.applications == [expected], rule.prompt == 0,
+                  Set(rule.authorizations).isSubset(of: Set(authorizations)) else { return false }
+            covered.formUnion(rule.authorizations)
+        }
+        return covered == Set(authorizations)
+    }
+
+    static func validate(slot: String, value: Data? = nil) throws {
+        guard (1...128).contains(slot.utf8.count), slot.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
+        }), value.map({ !$0.isEmpty && $0.count <= maximumValueSize }) ?? true else { throw MacTrustError.invalidInput }
+    }
+
+    static func loginPath(home: String) throws -> String {
+        guard home.hasPrefix("/"), home != "/", !home.utf8.contains(0),
+              home.split(separator: "/", omittingEmptySubsequences: false).dropFirst().allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw MacTrustError.unavailable }
+        return home + "/Library/Keychains/login.keychain-db"
+    }
+
+    @available(macOS, deprecated: 11.0, message: "Legacy Keychain query UI suppression, in addition to the scoped process guard.")
+    static func query(slot: String, keychain: Any) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service, kSecAttrAccount as String: slot,
+         kSecMatchSearchList as String: [keychain],
+         kSecUseDataProtectionKeychain as String: false,
+         kSecAttrSynchronizable as String: false,
+         kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+    }
+
+    static func check(_ status: OSStatus) throws {
+        switch status {
+        case errSecSuccess: return
+        case errSecItemNotFound: throw MacTrustError.missing
+        case errSecDuplicateItem: throw MacTrustError.replay
+        default: throw MacTrustError.unavailable
+        }
+    }
+
+    static func safeMetadata(_ info: stat, directory: Bool, uid: uid_t) -> Bool {
+        info.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG) &&
+        (info.st_uid == uid || (directory && info.st_uid == 0)) &&
+        info.st_mode & 0o022 == 0 && (directory || (info.st_nlink == 1 && info.st_size > 0))
+    }
+}
+
+/// Hold descriptors and verify every component, not just the final pathname.
+/// Same-UID malicious software and a Keychain owner can still replace/roll back
+/// the database; a legacy Keychain is not an anti-rollback or UID boundary.
+private final class PilotLoginFile {
+    private var files: [(path: String, fd: Int32, info: stat)] = []
+
+    init(path: String) throws {
+        do {
+            let components = ["/"] + path.split(separator: "/").map(String.init)
+            var current = ""
+            for (index, part) in components.enumerated() {
+                current = index == 0 ? "/" : (current == "/" ? "/" + part : current + "/" + part)
+                let directory = index < components.count - 1
+                let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (directory ? O_DIRECTORY : 0)
+                let fd = files.last.map { openat($0.fd, part, flags) } ?? open("/", flags)
+                guard fd >= 0 else { throw MacTrustError.unavailable }
+                var info = stat()
+                guard fstat(fd, &info) == 0, PilotStoreRules.safeMetadata(info, directory: directory, uid: getuid()) else {
+                    Darwin.close(fd)
+                    throw MacTrustError.unavailable
+                }
+                files.append((current, fd, info))
+                try checkACL(fd)
+            }
+            // Library and Keychains must belong to this account, not another user
+            // or a root-owned substitute. Ancestors may legitimately be root-owned.
+            guard files.count >= 4, files.suffix(4).allSatisfy({ $0.info.st_uid == getuid() }) else { throw MacTrustError.unavailable }
+            try revalidate()
+        } catch {
+            closeFiles()
+            throw error
+        }
+    }
+
+    func closeFiles() {
+        for file in files { Darwin.close(file.fd) }
+        files.removeAll()
+    }
+
+    func revalidate(allowDatabaseReplacement: Bool = false) throws {
+        if allowDatabaseReplacement {
+            // Security atomically replaces the DB on ordinary item writes. Reopen
+            // the complete no-follow chain and recheck file ownership, mode, link
+            // count and filesystem ACL; every protected parent must be unchanged.
+            guard let last = files.last else { throw MacTrustError.unavailable }
+            let current = try PilotLoginFile(path: last.path)
+            defer { current.closeFiles() }
+            guard current.files.count == files.count else { throw MacTrustError.unavailable }
+            for (before, after) in zip(files.dropLast(), current.files.dropLast()) {
+                guard before.info.st_dev == after.info.st_dev, before.info.st_ino == after.info.st_ino,
+                      before.info.st_uid == after.info.st_uid, before.info.st_mode == after.info.st_mode,
+                      before.info.st_nlink == after.info.st_nlink else { throw MacTrustError.unavailable }
+            }
+            return
+        }
+        for file in files {
+            var now = stat()
+            guard lstat(file.path, &now) == 0, now.st_dev == file.info.st_dev, now.st_ino == file.info.st_ino,
+                  now.st_uid == file.info.st_uid, now.st_mode == file.info.st_mode, now.st_nlink == file.info.st_nlink else { throw MacTrustError.unavailable }
+            try checkACL(file.fd)
+        }
+    }
+
+    private func checkACL(_ fd: Int32) throws {
+        errno = 0
+        guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
+            guard errno == ENOENT else { throw MacTrustError.unavailable }
+            return
+        }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var entry: acl_entry_t?
+        var selector = Int32(ACL_FIRST_ENTRY.rawValue)
+        while true {
+            errno = 0
+            let status = acl_get_entry(acl, selector, &entry)
+            if status == -1, errno == EINVAL { return } // Darwin's end-of-list.
+            guard status == 0, let entry else { throw MacTrustError.unavailable }
+            selector = Int32(ACL_NEXT_ENTRY.rawValue)
+            var tag = ACL_UNDEFINED_TAG
+            guard acl_get_tag_type(entry, &tag) == 0 else { throw MacTrustError.unavailable }
+            if tag == ACL_EXTENDED_DENY { continue }
+            guard tag == ACL_EXTENDED_ALLOW else { throw MacTrustError.unavailable }
+            var permissions: acl_permset_t?
+            guard acl_get_permset(entry, &permissions) == 0, let permissions else { throw MacTrustError.unavailable }
+            // Conservatively reject even owner-only mutation grants rather than
+            // guessing at inherited/group ACL semantics. Read-only grants are OK.
+            for bit in [ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD,
+                        ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER] {
+                guard acl_get_perm_np(permissions, bit) == 0 else { throw MacTrustError.unavailable }
+            }
+        }
+    }
+}

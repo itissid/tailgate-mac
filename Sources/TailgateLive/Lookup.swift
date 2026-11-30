@@ -106,8 +106,12 @@ private struct LookupPending {
     private var pending: LookupPending?
 
     public convenience init() throws {
-        do { self.init(trust: try MacTrust(), makeService: { try TailnetAPI(tailnet: $0) }, clock: { .now }) }
+        do { self.init(trust: try AuthoritySelector.open(), makeService: { try TailnetAPI(tailnet: $0) }, clock: { .now }) }
         catch { throw LookupFailure.untrusted }
+    }
+    /// Only invoked by the operator setup form; no credential ever returned to the caller.
+    public static func provision(_ configuration: LookupConfiguration) throws {
+        try AuthoritySelector.open().store(slot: "lookup-reader", value: configuration.encoded())
     }
     init(trust: LookupTrust, makeService: @escaping (String) throws -> LookupService, clock: @escaping () -> ContinuousClock.Instant) {
         self.trust = trust; self.makeService = makeService; self.clock = clock
