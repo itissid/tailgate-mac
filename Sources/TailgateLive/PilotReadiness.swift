@@ -7,23 +7,37 @@ import Foundation
         do { try LocalInstall.validate() } catch { return "identity-not-verified" }
         let store: PilotItems
         do { store = try PilotItems() } catch { return "store-unavailable" }
+        return run(store: store, diagnostic: { store.diagnostic })
+    }
+
+    private enum CheckFailure: Error { case mismatch }
+
+    // Internal fake-only test seam. The public entry point still validates the
+    // installed identity before constructing or touching a store.
+    static func run(store: PilotAuthorityStorage, diagnostic: () -> PilotStoreDiagnostic) -> String {
         let slot = "self-check-" + UUID().uuidString.lowercased()
         let a = Data(UUID().uuidString.utf8), b = Data(UUID().uuidString.utf8)
-        do { try store.add(slot, a) } catch { return "dummy-add-not-confirmed" }
+        func failure(_ stage: String) -> String { stage + ":" + diagnostic().suffix }
+        do { try store.add(slot, a) } catch {
+            // Add may have persisted before an ACL/invariant failure. Never
+            // bypass validation or attempt rollback deletion on that path.
+            return failure("dummy-add-not-confirmed")
+        }
         var result = "dummy-read-not-confirmed"
         do {
-            guard try store.get(slot) == a else { throw MacTrustError.unavailable }
+            guard try store.get(slot) == a else { throw CheckFailure.mismatch }
             result = "dummy-unique-add-not-confirmed"
-            do { try store.add(slot, b); throw MacTrustError.unavailable } catch MacTrustError.replay { }
+            do { try store.add(slot, b); throw CheckFailure.mismatch } catch MacTrustError.replay { }
             result = "dummy-replace-not-confirmed"
             try store.replace(slot, b)
-            guard try store.get(slot) == b else { throw MacTrustError.unavailable }
+            guard try store.get(slot) == b else { throw CheckFailure.mismatch }
             result = "ready"
-        } catch { /* safe stage only, never OS or item contents */ }
+        } catch is CheckFailure { /* No store error: retain only the check stage. */ }
+        catch { result = failure(result) } // Capture before cleanup changes the diagnostic.
         do {
             try store.delete(slot)
             do { _ = try store.get(slot); return "dummy-cleanup-not-confirmed" }
             catch MacTrustError.missing { return result }
-        } catch { return "dummy-cleanup-not-confirmed" }
+        } catch { return failure("dummy-cleanup-not-confirmed") }
     }
 }

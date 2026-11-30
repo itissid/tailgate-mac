@@ -55,6 +55,37 @@ struct PilotStoreTests {
         }
     }
 
+    @Test func diagnosticAllowlistsStatusesWithoutChangingThrownErrors() throws {
+        let allowed = [errSecAuthFailed, errSecInteractionNotAllowed, errSecInteractionRequired,
+                       errSecNotAvailable, errSecInvalidKeychain, errSecNoSuchKeychain,
+                       errSecParam, errSecItemNotFound, errSecDuplicateItem,
+                       errSecMissingEntitlement, errSecUserCanceled]
+        for stage in PilotStoreDiagnostic.Stage.allCases {
+            for status in allowed + [OSStatus(-99999), OSStatus(123456)] {
+                var diagnostic = PilotStoreDiagnostic()
+                diagnostic.begin(stage)
+                let expected: MacTrustError = status == errSecItemNotFound ? .missing :
+                    (status == errSecDuplicateItem ? .replay : .unavailable)
+                #expect(throws: expected) { try diagnostic.check(status) }
+                let code = allowed.contains(status) ? String(status) : "other"
+                #expect(diagnostic.suffix == stage.rawValue + ":" + code)
+                #expect(diagnostic.suffix.utf8.allSatisfy {
+                    (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 58
+                })
+            }
+        }
+    }
+
+    @Test func diagnosticClearsOldStatusAtEveryStageAndDoesNotReportSuccessAsFailure() throws {
+        var diagnostic = PilotStoreDiagnostic()
+        diagnostic.begin(.itemAdd)
+        #expect(throws: MacTrustError.unavailable) { try diagnostic.check(errSecInteractionNotAllowed) }
+        diagnostic.begin(.persistedACL)
+        #expect(diagnostic.suffix == "persisted-acl:unconfirmed")
+        try diagnostic.check(errSecSuccess)
+        #expect(diagnostic.suffix == "persisted-acl:unconfirmed")
+    }
+
     @Test func allReadModifyDeleteAndACLGrantsMustNameOnlyExpectedApp() {
         let expected = Data([1, 2, 3])
         let tags = PilotStoreRules.authorizations
