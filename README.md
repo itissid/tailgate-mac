@@ -4,7 +4,7 @@
 
 An agent can call Tailgate and wait: it submits a bounded `.tailgate` proposal on stdin and receives a status receipt. You don't run the command or locate a file. A manual file picker is also available. Submission alone does not contact Tailscale. When you choose **Review**, the trusted app compiles an allowed change, asks Tailscale to validate the full candidate, and displays the exact bytes it would send. Touch ID authorizes **that one request**, not a session in which the agent can make additional changes.
 
-**Release status:** buildable source with an offline demo and a guarded live policy/browser-enrollment path. No pre-signed binary is distributed here. A regular `swift run` build cannot access the live credential store. Live operations require either the provisioned Developer ID installation or a separately installed and pinned [single-user local pilot](Docs/local-live-pilot.md). No local build is trusted merely because it was signed or was copied into Applications. **Live auth-key minting is disabled**, not silently substituted for browser enrollment.
+**Release status:** buildable source with an offline demo and a guarded live policy review and write path. No pre-signed binary is distributed here. A regular `swift run` build cannot access the live credential store. Live operations require either the provisioned Developer ID installation or a separately installed and pinned [single-user local pilot](Docs/local-live-pilot.md). No local build is trusted merely because it was signed or was copied into Applications. **Live auth-key minting is disabled**, not silently substituted for browser enrollment.
 
 **Engineering guide:** [Who authorizes a Tailgate write?](Docs/trust-atlas.html) is a standalone HTML guide with UML deployment, object and sequence diagrams, plus a credential custody register. Open the downloaded file in a browser; no server or external scripts are required.
 
@@ -69,7 +69,7 @@ The **agent's words aren't policy**. Tailgate displays them as unverified contex
 | Candidate fails validation or a negative assertion | No write. Validation tests policy semantics, not packet delivery or VM health. |
 | Review edited, discarded, expired, replayed, or policy ETag changed | Requires a new review. The writer uses the exact validated bytes with `If-Match`, never an unconditional POST. |
 | POST times out, returns an unfamiliar success format, or the app crashes mid-write | Stops. A durable local lock blocks new writes. Reconcile is read-only, not “try again.” No automatic rollback. |
-| Browser enrollment | A human signs in on the intended VM. The app checks the pinned node key, exact tag, authorization, and applied policy. It never logs in, retags, or enrolls another machine on your behalf. |
+| Device enrollment and tags | No VM or node key is required. The rule matches every device carrying the destination tag; applying it does not assign tags, enroll a device, or prove connectivity. |
 | Proposal requests an auth key | **Refused before applying policy in live mode.** Tailscale's policy ETag does not guard key issuance, a bearer key isn't VM-bound, and this project has no provisioned private receiver or verified 300-second API lifetime. No key-creation endpoint is implemented. |
 
 **Trust model:** Tailscale authenticates an OAuth token; it does **not** verify the biometric signature. Locally the signed app verifies the signature against its pinned Secure Enclave public key. In the Developer ID build, macOS restricts Data Protection Keychain items to the signed app's private access group. The opt-in local pilot instead uses separate signer-restricted file-based Keychain items and a pinned local installation; this is not isolation from malicious software with control of the login account or the signing key. The installed code, signing process, host and administrator remain trusted. A stolen token or compromised signed release can bypass this local gate. Tag freshness is checked against inventory, not guaranteed by a distributed lock against other administrators.
@@ -77,7 +77,7 @@ The **agent's words aren't policy**. Tailgate displays them as unverified contex
 ## Provisioning and verification
 
 1. [Build, sign, notarize and install](Docs/signing.md) the trusted app. Keep signing and provisioning materials outside the repo and unavailable to untrusted agents. Do not loosen the runtime checks to get a development build working.
-2. Use distinct, narrowly scoped reader/writer OAuth clients and an independent VM node-key pin. See the [API contract and scope table](Docs/api-contract.md) and [browser enrollment contract](Docs/enrollment.md). Enter credentials into the installed app's secure setup fields, **never** chat, shell, CI, a proposal, or GitHub.
+2. Use distinct, narrowly scoped reader/writer OAuth clients. Supply the target tailnet, a proposal label and the existing source tag; there is no device pin to enter. See the [API contract and scope table](Docs/api-contract.md). Enter credentials into the installed app's secure setup fields, **never** chat, shell, CI, a proposal, or GitHub.
 3. In a dedicated test tailnet, use the [operator acceptance checklist](Docs/acceptance.md). Hardware authentication, production signing, actual server behavior, and successful enrollment are **not** certified by mock tests.
 
 | Code | Responsibility |

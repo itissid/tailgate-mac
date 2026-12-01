@@ -29,13 +29,23 @@ private enum ControllerFault: Error { case denied, duplicate, missing, disk, int
     var denyVerification = false
     var denyReceipt = false
     var denyFinish = false
+    var loadFailure: Error?
+    var storeFailure: Error?
+    var storeFailureAfterWrite: Error?
+    var storeAttempts = 0
+    var loadAttempts = 0
     func store(slot: String, value: Data) throws {
-        if slot == "configuration", slots[slot] != nil { throw ControllerFault.duplicate }
+        storeAttempts += 1
+        if let storeFailure { throw storeFailure }
+        if slot == "configuration", slots[slot] != nil { throw MacTrustError.alreadyProvisioned }
         if slot == "receipt", denyReceipt { throw ControllerFault.disk }
         slots[slot] = value
+        if let storeFailureAfterWrite { throw storeFailureAfterWrite }
     }
     func load(slot: String) throws -> Data {
-        guard let result = slots[slot] else { throw ControllerFault.missing }; return result
+        loadAttempts += 1
+        if let loadFailure { throw loadFailure }
+        guard let result = slots[slot] else { throw MacTrustError.missing }; return result
     }
     func sign(message: Data, reason: String) async throws -> Data {
         signed.append(message); try onSign?(); return message
@@ -110,31 +120,217 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
             #expect(target == ControllerFixture.tailnet); return api
         }, clock: clock)
     }
+    private func legacyConfiguration(node: String? = ControllerFixture.node) throws -> Data {
+        var value = ["tailnet": ControllerFixture.tailnet, "vm": "demo-vm", "source": "tag:demo-client",
+                     "readID": "fixture-reader", "readSecret": "fixture-reader-material",
+                     "writeID": "fixture-writer", "writeSecret": "fixture-writer-material"]
+        if let node { value["nodeKey"] = node }
+        return try JSONEncoder().encode(value)
+    }
     private func configured(clock: @escaping () -> ContinuousClock.Instant = { .now }) throws -> LiveController {
         let c = controller(clock: clock)
-        try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client", nodeKey: ControllerFixture.node,
-                        readClientID: "fixture-reader", readSecret: "fixture-reader-material",
-                        writeClientID: "fixture-writer", writeSecret: "fixture-writer-material")
+        try save(c)
         return c
+    }
+    private func legacyConfigured() throws -> LiveController {
+        trust.slots["configuration"] = try legacyConfiguration()
+        return controller()
+    }
+    private func legacyAppliedReceipt() throws -> (id: UUID, text: String) {
+        // Simulate a historical review that actually signed the old pin-bearing
+        // bytes. Never retrofit a pin into a new policy-only signed receipt.
+        let id = UUID(), text = "Historical signed pinned policy review: " + ControllerFixture.node
+        let digest = Data(SHA256.hash(data: Data(text.utf8)))
+        trust.reservations[id] = digest
+        trust.outcomes[id] = "applied"
+        let receipt: [String: Any] = ["id": id.uuidString, "fingerprint": ControllerFixture.sha(Data(text.utf8)),
+            "tailnet": ControllerFixture.tailnet, "vm": "demo-vm", "nodeKey": ControllerFixture.node,
+            "tag": ControllerFixture.target, "baseETag": "\"fixture-previous\"", "baseHash": ControllerFixture.sha(Data("fixture-prior-policy".utf8)),
+            "candidateHash": ControllerFixture.sha(api.snapshot.bytes), "postETag": api.snapshot.etag,
+            "appliedAt": Date().timeIntervalSinceReferenceDate]
+        trust.slots["receipt"] = try JSONSerialization.data(withJSONObject: receipt)
+        return (id, text)
+    }
+    private func save(_ c: LiveController, fields: [String: String] = [:]) throws {
+        try c.configure(tailnet: fields["tailnet"] ?? ControllerFixture.tailnet,
+                        vm: fields["vm"] ?? "demo-vm", source: fields["source"] ?? "tag:demo-client",
+                        readClientID: fields["readID"] ?? "fixture-reader", readSecret: fields["readSecret"] ?? "fixture-reader-material",
+                        writeClientID: fields["writeID"] ?? "fixture-writer", writeSecret: fields["writeSecret"] ?? "fixture-writer-material")
     }
     private var keyProposal: Data {
         Data(String(decoding: Compiler.example, as: UTF8.self).replacingOccurrences(of: "\"browser\"", with: "\"key\"").utf8)
     }
+    @Test func invalidLegacyPinCannotClaimConfiguredOrContactTailscale() throws {
+        trust.slots["configuration"] = try legacyConfiguration(node: "fixture-invalid-pin")
+        let c = controller()
+        #expect(throws: LiveFailure.setupReadUnconfirmed) { try c.configured() }
+        #expect(trust.storeAttempts == 0)
+        #expect(api.policiesRead == 0 && api.inventoriesRead == 0)
+        #expect(api.validated.isEmpty && api.submitted.isEmpty && trust.signed.isEmpty)
+    }
     @Test func noImplicitRequestsAndConfigureIsCreateOnly() throws {
         let c = try configured()
         #expect(api.policiesRead == 0); #expect(api.inventoriesRead == 0); #expect(trust.signed.isEmpty)
-        #expect(throws: LiveFailure.settings) {
-            try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client", nodeKey: ControllerFixture.node,
+        #expect(throws: LiveFailure.setupAlreadyProvisioned) {
+            try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client",
                             readClientID: "second-reader", readSecret: "second-reader-material",
                             writeClientID: "second-writer", writeSecret: "second-writer-material")
         }
+    }
+    @Test func policyOnlySetupRoundTripNeedsNoNodeOrDevice() async throws {
+        let c = controller()
+        #expect(try c.configured() == false)
+        try save(c)
+        let stored = try #require(trust.slots["configuration"])
+        let configuration = try #require(JSONSerialization.jsonObject(with: stored) as? [String: Any])
+        #expect(configuration["nodeKey"] == nil)
+        #expect(try c.configured())
+        #expect(api.inventory.isEmpty)
+        let review = try await c.prepare(proposal: Compiler.example)
+        #expect(review.text.contains("no device identity is pinned"))
+        #expect(!review.text.contains("nodekey:"))
+        #expect(trust.signed.isEmpty && api.submitted.isEmpty)
+        let result = try await c.execute(review)
+        #expect(result.contains("Policy write confirmed"))
+        #expect(result.contains("No device was enrolled or tagged"))
+        #expect(api.submitted.count == 1 && trust.signed == [Data(review.text.utf8)])
+        let receiptBytes = try #require(trust.slots["receipt"])
+        let receipt = try #require(JSONSerialization.jsonObject(with: receiptBytes) as? [String: Any])
+        #expect(receipt["nodeKey"] == nil)
+        #expect(try await c.reconcile().contains("Current policy matches the candidate"))
+        let reads = (api.policiesRead, api.inventoriesRead)
+        await #expect(throws: LiveFailure.enrollment) { try await c.checkEnrollment() }
+        #expect(api.policiesRead == reads.0 && api.inventoriesRead == reads.1)
+        #expect(trust.slots["configuration"] == stored)
+    }
+    @Test func setupInputFailuresAreSpecificAndNeverStoreOrUseAPI() throws {
+        let failures: [(String, String, LiveFailure)] = [
+            ("tailnet", "-", .setupTailnet), ("tailnet", "https://fixture.invalid", .setupTailnet),
+            ("vm", "Uppercase", .setupVM), ("vm", "", .setupVM),
+            ("source", "fixture", .setupSource), ("source", "tag:Uppercase", .setupSource),
+            ("readID", "", .setupReadIDLength), ("readID", String(repeating: "r", count: 257), .setupReadIDLength),
+            ("readID", "fixture reader", .setupReadIDCharacters), ("readID", "fixture-reader\n", .setupReadIDCharacters),
+            ("readSecret", "", .setupReadSecretLength), ("readSecret", String(repeating: "r", count: 1025), .setupReadSecretLength),
+            ("readSecret", "fixture-reader\t", .setupReadSecretCharacters), ("readSecret", "fixture-\u{e9}", .setupReadSecretCharacters),
+            ("writeID", "", .setupWriteIDLength), ("writeID", String(repeating: "w", count: 257), .setupWriteIDLength),
+            ("writeID", "fixture writer", .setupWriteIDCharacters), ("writeID", "fixture-writer\r", .setupWriteIDCharacters),
+            ("writeSecret", "", .setupWriteSecretLength), ("writeSecret", String(repeating: "w", count: 1025), .setupWriteSecretLength),
+            ("writeSecret", "fixture-writer\n", .setupWriteSecretCharacters), ("writeSecret", "fixture-\u{e9}", .setupWriteSecretCharacters),
+            ("writeID", "fixture-reader", .setupSameIDs), ("writeSecret", "fixture-reader-material", .setupSameSecrets)
+        ]
+        for (field, value, expected) in failures {
+            let c = controller()
+            #expect(throws: expected) { try save(c, fields: [field: value]) }
+            #expect(!expected.rawValue.contains(value) || value.isEmpty || value == "-")
+        }
+        #expect(trust.storeAttempts == 0 && trust.loadAttempts == 0 && trust.slots.isEmpty)
+        #expect(api.policiesRead == 0 && api.inventoriesRead == 0 && api.validated.isEmpty && api.submitted.isEmpty)
+        #expect(trust.signed.isEmpty && trust.reservations.isEmpty)
+    }
+    @Test func maximumCredentialLengthsRemainAcceptedWithoutPin() throws {
+        try save(controller(), fields: ["readID": String(repeating: "r", count: 256), "writeID": String(repeating: "w", count: 256),
+                                        "readSecret": String(repeating: "r", count: 1024), "writeSecret": String(repeating: "w", count: 1024)])
+        #expect(trust.storeAttempts == 1)
+        #expect(api.policiesRead == 0 && api.submitted.isEmpty)
+    }
+    @Test func duplicateSignalsRequireVerifiedReadbackBeforeClaimingExistingSetup() throws {
+        for signal in [MacTrustError.alreadyProvisioned, .replay] {
+            for saved in [nil, Data("fixture-corrupt-record".utf8), try legacyConfiguration(), try legacyConfiguration(node: nil)] {
+                trust.slots = saved.map { ["configuration": $0] } ?? [:]
+                trust.storeFailure = signal
+                let expected: LiveFailure = saved == nil || saved == Data("fixture-corrupt-record".utf8)
+                    ? .setupSaveUnconfirmed : .setupAlreadyProvisioned
+                #expect(throws: expected) { try save(controller()) }
+                #expect(trust.slots["configuration"] == saved)
+            }
+        }
+        #expect(trust.storeAttempts == 8 && trust.loadAttempts == 8)
+        #expect(api.policiesRead == 0 && api.inventoriesRead == 0 && api.submitted.isEmpty && trust.signed.isEmpty)
+    }
+    @Test func storageFailureAfterPersistenceIsUnconfirmedNotAbsentOrPreviouslySaved() throws {
+        trust.storeFailureAfterWrite = MacTrustError.unavailable
+        #expect(throws: LiveFailure.setupSaveUnconfirmed) { try save(controller()) }
+        #expect(trust.slots["configuration"] != nil)
+        #expect(trust.storeAttempts == 1 && trust.loadAttempts == 0)
+        #expect(api.policiesRead == 0 && api.submitted.isEmpty && trust.signed.isEmpty)
+    }
+    @Test func unreadableOrMalformedSavedSetupNeverClaimsAbsentOrComplete() throws {
+        let c = controller()
+        trust.loadFailure = MacTrustError.missing
+        #expect(try c.configured() == false)
+        for failure in [MacTrustError.unavailable, .keyChanged, .unresolvedIntent, .replay] {
+            trust.loadFailure = failure
+            #expect(throws: LiveFailure.setupReadUnconfirmed) { try c.configured() }
+        }
+        trust.loadFailure = nil
+        trust.slots["configuration"] = Data("fixture-corrupt-record".utf8)
+        #expect(throws: LiveFailure.setupReadUnconfirmed) { try c.configured() }
+        trust.slots["configuration"] = try legacyConfiguration(node: nil)
+        #expect(try c.configured())
+        trust.storeFailure = MacTrustError.alreadyProvisioned
+        trust.loadFailure = MacTrustError.unavailable
+        #expect(throws: LiveFailure.setupSaveUnconfirmed) { try save(c) }
+        #expect(trust.storeAttempts == 1 && api.policiesRead == 0 && api.submitted.isEmpty)
+    }
+    @Test func legacyPinnedSetupAndHistoricalReceiptRemainBoundWithoutRewrite() async throws {
+        let c = try legacyConfigured(), original = try #require(trust.slots["configuration"])
+        _ = try legacyAppliedReceipt()
+        #expect(try c.configured())
+        #expect(trust.storeAttempts == 0)
+        #expect(try await c.reconcile().contains("Current policy matches the candidate"))
+        api.inventory = [ControllerFixture.device(tags: [ControllerFixture.target])]
+        #expect(try await c.checkEnrollment().contains("authorized pinned node"))
+        #expect(trust.slots["configuration"] == original)
+        let receipt = try #require(trust.slots["receipt"])
+        var object = try #require(JSONSerialization.jsonObject(with: receipt) as? [String: Any])
+        let reads = (api.policiesRead, api.inventoriesRead)
+        object.removeValue(forKey: "nodeKey")
+        trust.slots["receipt"] = try JSONSerialization.data(withJSONObject: object)
+        await #expect(throws: LiveFailure.enrollment) { try await c.checkEnrollment() }
+        object["nodeKey"] = ControllerFixture.otherNode
+        trust.slots["receipt"] = try JSONSerialization.data(withJSONObject: object)
+        await #expect(throws: LiveFailure.noReceipt) { try await c.checkEnrollment() }
+        trust.slots["receipt"] = receipt
+        trust.slots["configuration"] = try legacyConfiguration(node: nil)
+        await #expect(throws: LiveFailure.noReceipt) { try await c.checkEnrollment() }
+        #expect(api.policiesRead == reads.0 && api.inventoriesRead == reads.1)
+    }
+    @Test func newPolicyReviewFromLegacySetupDoesNotReuseItsPin() async throws {
+        let c = try legacyConfigured(), original = try #require(trust.slots["configuration"])
+        let review = try await c.prepare(proposal: Compiler.example)
+        #expect(!review.text.contains(ControllerFixture.node) && !review.text.contains("nodekey:"))
+        #expect(review.text.contains("Proposal label:"))
+        _ = try await c.execute(review)
+        let receipt = try #require(trust.slots["receipt"])
+        let object = try #require(JSONSerialization.jsonObject(with: receipt) as? [String: Any])
+        #expect(object["nodeKey"] == nil && object["version"] as? Int == 2)
+        #expect(try await c.reconcile().contains("Current policy matches the candidate"))
+        let reads = (api.policiesRead, api.inventoriesRead)
+        await #expect(throws: LiveFailure.enrollment) { try await c.checkEnrollment() }
+        #expect(api.policiesRead == reads.0 && api.inventoriesRead == reads.1)
+        #expect(trust.slots["configuration"] == original)
+    }
+    @Test func setupErrorsNeverEchoPrivateUnderlyingFailures() throws {
+        struct PrivateFailure: Error, CustomStringConvertible {
+            var description: String { "fixture-private-error-not-for-status" }
+        }
+        trust.storeFailure = PrivateFailure()
+        do { try save(controller()); Issue.record("Store unexpectedly succeeded") }
+        catch {
+            #expect(error as? LiveFailure == .setupSaveUnconfirmed)
+            #expect(!error.localizedDescription.contains("fixture-private-error-not-for-status"))
+            #expect(!error.localizedDescription.contains("fixture-reader-material"))
+        }
+        trust.loadFailure = PrivateFailure()
+        #expect(throws: LiveFailure.setupReadUnconfirmed) { try controller().configured() }
+        #expect(api.policiesRead == 0 && api.submitted.isEmpty)
     }
     @Test func exactDisplayedReviewIsSignedAndOnlyReviewedBodyPostedOnce() async throws {
         let c = try configured(), review = try await c.prepare(proposal: Compiler.example)
         let candidate = try #require(api.validated.last)
         #expect(review.text.hasSuffix(String(decoding: candidate, as: UTF8.self)))
         #expect(review.fingerprint == ControllerFixture.sha(Data(review.text.utf8)))
-        #expect(review.text.contains(ControllerFixture.node)); #expect(review.text.contains("If-Match: \"fixture-1\""))
+        #expect(!review.text.contains("nodekey:")); #expect(review.text.contains("If-Match: \"fixture-1\""))
         #expect(api.submitted.isEmpty); #expect(trust.signed.isEmpty)
         let result = try await c.execute(review)
         #expect(result.contains("No key was issued")); #expect(trust.signed == [Data(review.text.utf8)])
@@ -243,7 +439,7 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
         for mode in [ControllerAPI.ApplyMode.wrongBody, .unchangedETag] {
             let localTrust = ControllerTrust(), localAPI = ControllerAPI()
             let c = LiveController(trust: localTrust, makeAPI: { _ in localAPI }, clock: { .now })
-            try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client", nodeKey: ControllerFixture.node,
+            try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client",
                             readClientID: "fixture-reader", readSecret: "fixture-reader-material", writeClientID: "fixture-writer", writeSecret: "fixture-writer-material")
             let review = try await c.prepare(proposal: Compiler.example); localAPI.applyMode = mode
             await #expect(throws: LiveFailure.unknown) { try await c.execute(review) }
@@ -257,8 +453,9 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
         await #expect(throws: LiveFailure.blocked) { try await controller().prepare(proposal: Compiler.example) }
     }
     @Test func reconciliationAndPinnedEnrollmentAreReadOnly() async throws {
-        let c = try configured(), review = try await c.prepare(proposal: Compiler.example)
-        _ = try await c.execute(review); let writes = api.submitted.count, signatures = trust.signed.count
+        let c = try legacyConfigured()
+        _ = try legacyAppliedReceipt()
+        let writes = api.submitted.count, signatures = trust.signed.count
         #expect(try await c.reconcile().contains("matches the candidate"))
         #expect(try await c.checkEnrollment().contains("Waiting"))
         api.inventory = [ControllerFixture.device(node: ControllerFixture.otherNode)]
@@ -277,8 +474,8 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
         #expect(api.submitted.count == writes)
     }
     @Test func matchingPinnedNodeCannotHideASecondDestinationTagHolder() async throws {
-        let c = try configured(), review = try await c.prepare(proposal: Compiler.example)
-        _ = try await c.execute(review)
+        let c = try legacyConfigured()
+        _ = try legacyAppliedReceipt()
         let writes = api.submitted.count, signatures = trust.signed.count
         let pinned = ControllerFixture.device(tags: [ControllerFixture.target])
         let conflict = TailnetDevice(id: "fixture-other-device", nodeID: "fixture-other-node", nodeKey: ControllerFixture.otherNode,
@@ -324,8 +521,8 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
         for longID in [true, false] {
             let localTrust = ControllerTrust(), localAPI = ControllerAPI()
             let c = LiveController(trust: localTrust, makeAPI: { _ in localAPI }, clock: { .now })
-            #expect(throws: LiveFailure.settings) {
-                try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client", nodeKey: ControllerFixture.node,
+            #expect(throws: longID ? LiveFailure.setupReadIDLength : LiveFailure.setupReadSecretLength) {
+                try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client",
                     readClientID: longID ? String(repeating: "r", count: 257) : "fixture-reader",
                     readSecret: longID ? "fixture-reader-material" : String(repeating: "r", count: 4097),
                     writeClientID: "fixture-writer", writeSecret: "fixture-writer-material")
@@ -334,18 +531,17 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
         }
     }
     @Test func enrollmentCannotUseMutableReceiptWithoutMatchingAppliedJournalRecord() async throws {
-        let c = try configured(), review = try await c.prepare(proposal: Compiler.example)
-        _ = try await c.execute(review)
+        let c = try legacyConfigured(), review = try legacyAppliedReceipt()
         api.inventory = [ControllerFixture.device(tags: [ControllerFixture.target])]
         #expect(try await c.checkEnrollment().contains("authorized pinned node"))
         let before = api.policiesRead
         trust.reservations[review.id] = Data(repeating: 0, count: 32)
         await #expect(throws: LiveFailure.enrollment) { try await c.checkEnrollment() }
-        #expect(api.policiesRead == before); #expect(api.submitted.count == 1)
+        #expect(api.policiesRead == before); #expect(api.submitted.isEmpty)
         trust.reservations[review.id] = Data(SHA256.hash(data: Data(review.text.utf8)))
         trust.outcomes[review.id] = "rejected"
         await #expect(throws: LiveFailure.enrollment) { try await c.checkEnrollment() }
-        #expect(api.policiesRead == before); #expect(api.submitted.count == 1)
+        #expect(api.policiesRead == before); #expect(api.submitted.isEmpty)
     }
     @Test func readFailureAndMissingReceiptsNeverProduceWrites() async throws {
         let c = try configured(); api.readFails = true

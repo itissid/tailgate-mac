@@ -5,6 +5,23 @@ import TailgateCore
 public enum LiveFailure: String, LocalizedError {
     case untrusted = "Live mode requires the verified installed release or the certificate- and build-pinned local pilot app."
     case settings = "Configuration is missing, invalid, already provisioned, or inaccessible. Use separate, narrowly scoped reader and writer clients."
+    case setupTailnet = "Tailnet ID is invalid. Use the exact API Tailnet ID from Tailscale Settings, not a URL, display name, or the default alias. Remove spaces and line breaks."
+    case setupVM = "Proposal label must be 1–64 lowercase letters, digits, or hyphens, start with a letter, and end with a letter or digit."
+    case setupSource = "Source tag must start with tag: followed by 1–48 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit."
+    case setupNodeKey = "A legacy saved device binding is invalid. Do not modify or replace its protected records."
+    case setupReadIDLength = "Read client ID must contain 1–256 ASCII characters."
+    case setupReadIDCharacters = "Read client ID must contain only printable ASCII characters, without spaces or line breaks."
+    case setupReadSecretLength = "Read client secret must contain 1–1024 ASCII characters."
+    case setupReadSecretCharacters = "Read client secret must contain only printable ASCII characters, without spaces or line breaks."
+    case setupWriteIDLength = "Write client ID must contain 1–256 ASCII characters."
+    case setupWriteIDCharacters = "Write client ID must contain only printable ASCII characters, without spaces or line breaks."
+    case setupWriteSecretLength = "Write client secret must contain 1–1024 ASCII characters."
+    case setupWriteSecretCharacters = "Write client secret must contain only printable ASCII characters, without spaces or line breaks."
+    case setupSameIDs = "Read and write client IDs must be different. Create two separate OAuth clients."
+    case setupSameSecrets = "Read and write client secrets must be different. Check that each secret belongs to its separate OAuth client."
+    case setupAlreadyProvisioned = "A readable, locally valid setup already exists. This form cannot overwrite it; credential rotation requires a separately reviewed action."
+    case setupSaveUnconfirmed = "Keychain setup save was not confirmed. Some setup records may have been stored. Do not delete or overwrite them; check the saved setup before trying again."
+    case setupReadUnconfirmed = "Saved setup could not be read and verified. This does not establish whether setup is absent or complete. No saved records were changed."
     case busy = "Another operation is in progress."
     case blocked = "An unresolved write or an unavailable journal blocks new writes. Use read-only reconciliation."
     case invalid = "Unsupported policy, proposal, or occupied tag. Nothing was applied. See the supported policy subset."
@@ -50,15 +67,31 @@ public struct LiveReview: Identifiable, Sendable {
     fileprivate init(id: UUID, text: String) { self.id = id; self.text = text; self.fingerprint = hash(Data(text.utf8)) }
 }
 private struct Configuration: Codable {
-    let tailnet, vm, source, nodeKey, readID, readSecret, writeID, writeSecret: String
+    let tailnet, vm, source, readID, readSecret, writeID, writeSecret: String
+    // Read legacy pinned setups without rewriting immutable Keychain configuration.
+    // New policy-only setup never supplies or stores a device identity.
+    let nodeKey: String?
     var reader: OAuthCredential { .init(clientID: readID, secret: readSecret) }
     var writer: OAuthCredential { .init(clientID: writeID, secret: writeSecret) }
     func validate() throws {
-        func printable(_ s: String) -> Bool { (1...1024).contains(s.utf8.count) && s.utf8.allSatisfy { (33...126).contains($0) } }
-        guard Compiler.validVM(vm), Compiler.validSource(source), readID.utf8.count <= 256, writeID.utf8.count <= 256,
-              [readID, readSecret, writeID, writeSecret].allSatisfy(printable), readID != writeID, readSecret != writeSecret else { throw LiveFailure.settings }
-        _ = try EnrollmentVMBinding(label: vm, nodeKey: nodeKey)
-        _ = try TailnetAPI(tailnet: tailnet) // shape only; no connection
+        guard Compiler.validVM(vm) else { throw LiveFailure.setupVM }
+        guard Compiler.validSource(source) else { throw LiveFailure.setupSource }
+        if let nodeKey {
+            do { _ = try EnrollmentVMBinding(label: vm, nodeKey: nodeKey) }
+            catch { throw LiveFailure.setupNodeKey }
+        }
+        do { _ = try TailnetAPI(tailnet: tailnet) } // Shape only; no connection.
+        catch { throw LiveFailure.setupTailnet }
+        func credential(_ value: String, maximum: Int, length: LiveFailure, characters: LiveFailure) throws {
+            guard (1...maximum).contains(value.utf8.count) else { throw length }
+            guard value.utf8.allSatisfy({ (33...126).contains($0) }) else { throw characters }
+        }
+        try credential(readID, maximum: 256, length: .setupReadIDLength, characters: .setupReadIDCharacters)
+        try credential(readSecret, maximum: 1024, length: .setupReadSecretLength, characters: .setupReadSecretCharacters)
+        try credential(writeID, maximum: 256, length: .setupWriteIDLength, characters: .setupWriteIDCharacters)
+        try credential(writeSecret, maximum: 1024, length: .setupWriteSecretLength, characters: .setupWriteSecretCharacters)
+        guard readID != writeID else { throw LiveFailure.setupSameIDs }
+        guard readSecret != writeSecret else { throw LiveFailure.setupSameSecrets }
     }
 }
 private struct Prepared {
@@ -66,7 +99,9 @@ private struct Prepared {
     let cfgStamp: String, deadline: ContinuousClock.Instant
 }
 private struct Receipt: Codable {
-    let id: UUID, fingerprint: String, tailnet: String, vm: String, nodeKey: String, tag: String
+    // Absent in historical pinned receipts. v2 is explicitly policy-only.
+    let version: Int?
+    let id: UUID, fingerprint: String, tailnet: String, vm: String, nodeKey: String?, tag: String
     let baseETag: String, baseHash: String, candidateHash: String
     var postETag: String?, appliedAt: Date?
 }
@@ -90,16 +125,29 @@ private struct Receipt: Codable {
     private func clearJournal() throws {
         do { try trust.assertNoUnresolvedIntents() } catch { throw LiveFailure.blocked }
     }
-    public func configured() throws -> Bool {
-        do { _ = try trust.load(slot: "configuration"); return true }
-        catch MacTrustError.missing { return false }
-        catch { throw LiveFailure.settings }
+    private func verifyStoredConfiguration() throws {
+        let bytes = try trust.load(slot: "configuration")
+        let stored = try JSONDecoder().decode(Configuration.self, from: bytes)
+        try stored.validate()
     }
-    public func configure(tailnet: String, vm: String, source: String, nodeKey: String, readClientID: String, readSecret: String, writeClientID: String, writeSecret: String) throws {
+    public func configured() throws -> Bool {
+        do { try verifyStoredConfiguration(); return true }
+        catch MacTrustError.missing { return false }
+        catch { throw LiveFailure.setupReadUnconfirmed }
+    }
+    public func configure(tailnet: String, vm: String, source: String, readClientID: String, readSecret: String, writeClientID: String, writeSecret: String) throws {
         try start(); defer { busy = false }; discard(); try clearJournal()
-        let c = Configuration(tailnet: tailnet, vm: vm, source: source, nodeKey: nodeKey, readID: readClientID, readSecret: readSecret, writeID: writeClientID, writeSecret: writeSecret)
-        do { try c.validate(); try trust.store(slot: "configuration", value: JSONEncoder().encode(c)) }
-        catch { throw LiveFailure.settings }
+        let c = Configuration(tailnet: tailnet, vm: vm, source: source, readID: readClientID, readSecret: readSecret, writeID: writeClientID, writeSecret: writeSecret, nodeKey: nil)
+        try c.validate() // Specific local input errors precede every store attempt.
+        do { try trust.store(slot: "configuration", value: JSONEncoder().encode(c)) }
+        catch let error as MacTrustError where error == .alreadyProvisioned || error == .replay {
+            // PilotAuthority may report a duplicate setup marker before onboarding
+            // completed. A duplicate alone is not evidence of a usable saved setup.
+            do { try verifyStoredConfiguration() }
+            catch { throw LiveFailure.setupSaveUnconfirmed }
+            throw LiveFailure.setupAlreadyProvisioned
+        }
+        catch { throw LiveFailure.setupSaveUnconfirmed }
     }
     /// Generate a proposal from operator-provisioned selectors. No HTTP, signature, or policy mutation.
     public func exampleProposal() throws -> Data {
@@ -157,8 +205,9 @@ private struct Receipt: Codable {
         Existing policy SHA-256: \(baseHash)
         Request body SHA-256: \(bodyHash)
         Tailscale server validation passed. Local proposal mode: browser, no key issuance.
-        VM: \(c.vm); independently pinned node: \(c.nodeKey)
-        Source: \(c.source); destination: \(p.tag). Browser enrollment is a separate human action.
+        Proposal label: \(c.vm) (label only; no device identity is pinned).
+        Source: \(c.source); destination: \(p.tag). Policy matches every device carrying that tag.
+        This write does not enroll devices, assign tags, or prove device reachability.
 
         \(diff)
 
@@ -185,7 +234,7 @@ private struct Receipt: Codable {
         do { base = try await api.getPolicy(using: c.reader); devices = try await api.devices(using: c.reader) } catch { throw LiveFailure.read }
         try current(); guard base.etag == p.etag, hash(base.bytes) == p.baseHash,
             let fresh = try? compile(p.proposal, base.bytes, devices, c), fresh.candidate == p.candidate else { throw LiveFailure.stale }
-        var receipt = Receipt(id: review.id, fingerprint: review.fingerprint, tailnet: c.tailnet, vm: c.vm, nodeKey: c.nodeKey, tag: p.tag, baseETag: p.etag, baseHash: p.baseHash, candidateHash: hash(p.candidate))
+        var receipt = Receipt(version: 2, id: review.id, fingerprint: review.fingerprint, tailnet: c.tailnet, vm: c.vm, nodeKey: nil, tag: p.tag, baseETag: p.etag, baseHash: p.baseHash, candidateHash: hash(p.candidate))
         do {
             try trust.reserveIntent(id: review.id, digest: Data(SHA256.hash(data: message)))
             try save(receipt)
@@ -208,11 +257,16 @@ private struct Receipt: Codable {
         }
         receipt.postETag = post.etag; receipt.appliedAt = Date()
         do { try save(receipt); try trust.finishIntent(id: review.id, outcome: "applied") } catch { throw LiveFailure.unknown }
-        return "Policy write confirmed. No key was issued. Complete browser sign-in on the pinned VM, then check enrollment."
+        return "Policy write confirmed. No key was issued. No device was enrolled or tagged, and device reachability was not verified."
     }
     private func save(_ r: Receipt) throws { try trust.store(slot: "receipt", value: JSONEncoder().encode(r)) }
     private func loadReceipt(_ c: Configuration) throws -> Receipt {
-        guard let data = try? trust.load(slot: "receipt"), let r = try? JSONDecoder().decode(Receipt.self, from: data), r.tailnet == c.tailnet, r.vm == c.vm, r.nodeKey == c.nodeKey else { throw LiveFailure.noReceipt }; return r
+        guard let data = try? trust.load(slot: "receipt"), let r = try? JSONDecoder().decode(Receipt.self, from: data),
+              r.tailnet == c.tailnet, r.vm == c.vm,
+              r.version == nil || r.version == 1 || r.version == 2,
+              r.nodeKey == nil || r.nodeKey == c.nodeKey,
+              r.version != 2 || r.nodeKey == nil else { throw LiveFailure.noReceipt }
+        return r
     }
     /// Observes; never clears locks, attributes a remote change to us, or retries writes.
     public func reconcile() async throws -> String {
@@ -233,15 +287,20 @@ private struct Receipt: Codable {
         let status = observed == r.candidateHash ? "Current policy matches the candidate." : observed == r.baseHash ? "Current policy matches the prior policy." : "Current policy matches neither recorded hash."
         return status + (unresolved ? " An unresolved journal entry still blocks writes. Inspect the authoritative audit trail; no automatic retry, unlock, or rollback." : " No outstanding write lock. No changes made.")
     }
+    /// Read-only compatibility for historical pin-bearing signed receipts only.
+    /// New policy-only setup, reviews and receipts never establish enrollment.
     public func checkEnrollment() async throws -> String {
         try start(); defer { busy = false }; try clearJournal(); let (c, api, _) = try context(), r = try loadReceipt(c)
-        guard let stamp = r.postETag, let when = r.appliedAt, r.fingerprint.count == 64 else { throw LiveFailure.enrollment }
+        // Policy-only receipts cannot prove enrollment. Require the independent
+        // legacy pin covered by the signed review, never infer it from tags/names.
+        guard r.version != 2, let nodeKey = c.nodeKey, r.nodeKey == nodeKey,
+              let stamp = r.postETag, let when = r.appliedAt, r.fingerprint.count == 64 else { throw LiveFailure.enrollment }
         let hex = Array(r.fingerprint.utf8)
         guard hex.count == 64 else { throw LiveFailure.enrollment }
         let bytes = stride(from: 0, to: hex.count, by: 2).compactMap { UInt8(String(decoding: hex[$0..<$0+2], as: UTF8.self), radix: 16) }
         guard bytes.count == 32, (try? trust.hasApplied(id: r.id, digest: Data(bytes))) == true else { throw LiveFailure.enrollment }
         do {
-            let plan = try BrowserEnrollmentPlan(reviewID: r.id, tailnet: c.tailnet, reviewedPlanSHA256: r.fingerprint, appliedPolicySHA256: r.candidateHash, postApplyETag: stamp, binding: EnrollmentVMBinding(label: c.vm, nodeKey: c.nodeKey), expectedTag: r.tag, startedAt: when)
+            let plan = try BrowserEnrollmentPlan(reviewID: r.id, tailnet: c.tailnet, reviewedPlanSHA256: r.fingerprint, appliedPolicySHA256: r.candidateHash, postApplyETag: stamp, binding: EnrollmentVMBinding(label: c.vm, nodeKey: nodeKey), expectedTag: r.tag, startedAt: when)
             guard Date() < plan.deadline else { throw LiveFailure.enrollment }
             let a = try await api.getPolicy(using: c.reader), list = try await api.devices(using: c.reader), observedAt = Date(), b = try await api.getPolicy(using: c.reader)
             let snap = EnrollmentSnapshot(tailnet: c.tailnet, policyETagBefore: a.etag, policyETagAfter: b.etag, policySHA256Before: hash(a.bytes), policySHA256After: hash(b.bytes), devices: list.map { .init(id: $0.id, nodeKey: $0.nodeKey, tags: $0.tags, authorized: $0.authorized) }, observedAt: observedAt)

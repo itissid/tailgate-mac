@@ -12,7 +12,6 @@ private enum PilotFixture {
     static let vm = "pilot-vm"
     static let source = "tag:pilot-client"
     static let target = "tag:workload-pilot-api"
-    static let node = "nodekey:" + String(repeating: "a", count: 64)
     static let originalETag = "\"offline-policy-1\""
     static let storedETag = "\"offline-policy-2\""
     static let readerID = "offline-reader"
@@ -198,7 +197,7 @@ private actor PilotWire: HTTPTransport {
                 #expect(tailnet == PilotFixture.tailnet)
                 return try TailnetAPI(tailnet: tailnet, transport: wire)
             }, clock: { .now })
-            try controller.configure(tailnet: PilotFixture.tailnet, vm: PilotFixture.vm, source: PilotFixture.source, nodeKey: PilotFixture.node,
+            try controller.configure(tailnet: PilotFixture.tailnet, vm: PilotFixture.vm, source: PilotFixture.source,
                                      readClientID: PilotFixture.readerID, readSecret: PilotFixture.readerSecret,
                                      writeClientID: PilotFixture.writerID, writeSecret: PilotFixture.writerSecret)
             #expect(await wire.requests.isEmpty)
@@ -228,7 +227,7 @@ private actor PilotWire: HTTPTransport {
             #expect(review.text.contains("Request body SHA-256: " + PilotFixture.sha(candidate)))
             #expect(review.text.contains("Existing policy SHA-256: " + PilotFixture.sha(PilotFixture.base)))
             #expect(review.fingerprint == PilotFixture.sha(Data(review.text.utf8)))
-            #expect(review.text.contains(PilotFixture.node))
+            #expect(!review.text.contains("nodekey:"))
             #expect(!review.text.contains(PilotFixture.readerSecret)); #expect(!review.text.contains(PilotFixture.writerSecret))
 
             if path == .declined {

@@ -137,7 +137,12 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
                 switch error as? LiveFailure {
                 case .stale: result = .stale
                 case .signature: result = .declined
-                case .obsolete, .settings, .read, .invalid, .keyDisabled, .untrusted, .validation, .busy, .enrollment, .noReceipt: result = .rejected
+                case .obsolete, .settings, .read, .invalid, .keyDisabled, .untrusted, .validation, .busy, .enrollment, .noReceipt,
+                     .setupTailnet, .setupVM, .setupSource, .setupNodeKey,
+                     .setupReadIDLength, .setupReadIDCharacters, .setupReadSecretLength, .setupReadSecretCharacters,
+                     .setupWriteIDLength, .setupWriteIDCharacters, .setupWriteSecretLength, .setupWriteSecretCharacters,
+                     .setupSameIDs, .setupSameSecrets, .setupAlreadyProvisioned, .setupSaveUnconfirmed, .setupReadUnconfirmed:
+                    result = .rejected
                 case .blocked, .unknown, .none: result = .unknown
                 }
                 self.finish(result)

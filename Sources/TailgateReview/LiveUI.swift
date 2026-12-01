@@ -8,11 +8,16 @@ import UniformTypeIdentifiers
 
 /// The view model is inert until the operator explicitly activates the live session.
 /// Foundation/network error descriptions and credential material never enter its status text.
-@MainActor private final class LiveModel: ObservableObject {
+@MainActor final class LiveModel: ObservableObject {
+    enum CredentialField: CaseIterable {
+        case readClientID, readSecret, writeClientID, writeSecret
+    }
+
+    // Reveal is transient operator UI state, never saved or restored from Keychain.
+    @Published private(set) var revealedCredential: CredentialField?
     @Published var tailnet = ""
     @Published var vm = ""
     @Published var source = ""
-    @Published var nodeKey = ""
     @Published var readClientID = ""
     @Published var readSecret = ""
     @Published var writeClientID = ""
@@ -23,7 +28,9 @@ import UniformTypeIdentifiers
     @Published var active = false
     @Published var isConfigured = false
     @Published var busy = false
-    @Published var setupExpanded = true
+    @Published var setupExpanded = true {
+        didSet { if !setupExpanded { remaskCredentials() } }
+    }
     @Published var status = "Live mode is inactive. No credentials or network have been accessed."
 
     private var controller: LiveController?
@@ -33,7 +40,7 @@ import UniformTypeIdentifiers
     private var task: Task<Void, Never>?
 
     var completeSetup: Bool {
-        [tailnet, vm, source, nodeKey, readClientID, readSecret, writeClientID, writeSecret]
+        [tailnet, vm, source, readClientID, readSecret, writeClientID, writeSecret]
             .allSatisfy { !$0.isEmpty }
     }
 
@@ -59,21 +66,41 @@ import UniformTypeIdentifiers
     }
 
     func saveConfiguration() {
-        guard !busy, completeSetup, let controller else { return }
-        invalidateReview()
-        busy = true
-        defer { busy = false; clearCredentials() }
-        do {
-            try controller.configure(tailnet: tailnet, vm: vm, source: source, nodeKey: nodeKey,
+        remaskCredentials()
+        guard let controller else { return }
+        saveConfiguration {
+            try controller.configure(tailnet: tailnet, vm: vm, source: source,
                                      readClientID: readClientID, readSecret: readSecret,
                                      writeClientID: writeClientID, writeSecret: writeSecret)
+        }
+    }
+
+    // The production controller and dummy-only UI tests share this exact state
+    // transition. The closure does not grant an alternate storage/API authority.
+    func saveConfiguration(using save: () throws -> Void) {
+        remaskCredentials()
+        guard !busy, completeSetup else { return }
+        invalidateReview()
+        busy = true
+        defer { busy = false }
+        do {
+            try save()
+            clearCredentials()
             setupExpanded = false
             isConfigured = true
             status = "Configuration saved to the app's private Keychain storage. Credential fields have been cleared. No policy request was sent."
         } catch {
-            status = safeMessage(error, fallback: "Configuration was not confirmed. Credential fields have been cleared; correct the setup and enter them again. No policy request was sent.")
+            status = safeMessage(error, fallback: "Configuration was not confirmed. No policy request was sent.")
+                + " Entered values remain in this open form so you can correct the setup. They are cleared when you close the live session."
         }
     }
+
+    func toggleCredentialVisibility(_ field: CredentialField) {
+        guard !busy else { return }
+        revealedCredential = revealedCredential == field ? nil : field
+    }
+
+    func remaskCredentials() { revealedCredential = nil }
 
     func editProposal(_ value: String) {
         guard !busy else { return }
@@ -164,7 +191,7 @@ import UniformTypeIdentifiers
     }
 
     private func clearCredentials() {
-        nodeKey = ""
+        remaskCredentials()
         readClientID = ""
         readSecret = ""
         writeClientID = ""
@@ -246,22 +273,6 @@ import UniformTypeIdentifiers
         }
     }
 
-    func checkEnrollment() {
-        guard !busy, isConfigured else { return }
-        invalidateReview()
-        status = "Checking the pinned device and policy using read-only requests."
-        start { [weak self] controller, currentEpoch in
-            do {
-                let receipt = try await controller.checkEnrollment()
-                guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
-                self.status = receipt
-            } catch {
-                guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
-                self.status = self.safeMessage(error, fallback: "Enrollment could not be verified. No enrollment, tag change, or other write was attempted by this check.")
-            }
-        }
-    }
-
     func reconcile() {
         guard !busy, isConfigured else { return }
         invalidateReview()
@@ -295,6 +306,7 @@ import UniformTypeIdentifiers
 /// Separate from the offline workbench. Creating this view performs no operation.
 @MainActor struct LiveWorkbench: View {
     @StateObject private var model = LiveModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -334,6 +346,15 @@ import UniformTypeIdentifiers
         }
         .padding(20)
         .frame(minWidth: 720, minHeight: 600)
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { model.remaskCredentials() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            model.remaskCredentials()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            model.remaskCredentials()
+        }
         .onDisappear { model.close() }
     }
 
@@ -384,11 +405,9 @@ import UniformTypeIdentifiers
                         }
                     }
                     Divider()
-                    HStack {
-                        Button("Check pinned enrollment (read only)") { model.checkEnrollment() }
-                        Button("Recover last outcome (read only)") { model.reconcile() }
-                    }.disabled(model.busy || !model.isConfigured)
-                    Text("Recovery never retries a policy write. Checking enrollment never logs in, changes tags, or enrolls a client.")
+                    Button("Recover last outcome (read only)") { model.reconcile() }
+                        .disabled(model.busy || !model.isConfigured)
+                    Text("Recovery checks the policy without retrying the write. Applying a policy does not enroll a device or assign it a tag.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -401,23 +420,52 @@ import UniformTypeIdentifiers
                 Text("Use a test tailnet and an existing source tag. Enter two different OAuth clients obtained from your admin console. Save once, then choose Use a real-tag pilot example. Do not share these fields with an agent. Nothing is written to Tailscale during setup.")
                     .font(.callout).foregroundStyle(.secondary)
                 LabeledContent("Tailnet ID") { TextField("Exact tailnet ID; not the default alias", text: $model.tailnet) }
-                LabeledContent("Intended VM label") { TextField("Locally trusted VM label", text: $model.vm) }
+                LabeledContent("Proposal label") { TextField("Label to match in the proposal; no VM required", text: $model.vm) }
                 LabeledContent("Source tag") { TextField("Existing tag allowed to connect", text: $model.source) }
-                LabeledContent("Pinned node key") { SecureField("Independently verified node key", text: $model.nodeKey) }
-                LabeledContent("Read client ID") { SecureField("Read-only OAuth client ID", text: $model.readClientID) }
-                LabeledContent("Read client secret") { SecureField("Read-only OAuth client secret", text: $model.readSecret) }
-                LabeledContent("Write client ID") { SecureField("Scoped writer OAuth client ID", text: $model.writeClientID) }
-                LabeledContent("Write client secret") { SecureField("Scoped writer OAuth client secret", text: $model.writeSecret) }
+                credentialField("Read client ID", placeholder: "Read-only OAuth client ID", field: .readClientID, text: $model.readClientID)
+                credentialField("Read client secret", placeholder: "Read-only OAuth client secret", field: .readSecret, text: $model.readSecret)
+                credentialField("Write client ID", placeholder: "Scoped writer OAuth client ID", field: .writeClientID, text: $model.writeClientID)
+                credentialField("Write client secret", placeholder: "Scoped writer OAuth client secret", field: .writeSecret, text: $model.writeSecret)
                 Button("Save setup privately on this Mac") { model.saveConfiguration() }
                     .disabled(model.busy || !model.completeSetup)
-                Text("Private input fields are cleared after every save attempt. Values are not read back into the form.")
+                Text("A failed save keeps your entries in this open form. A successful save or closing the live session clears them. Show reveals one entered value at a time; Hide returns to editing. Saved values are never read back into this form.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(.top, 8)
             .disabled(model.busy)
             .privacySensitive()
-            .onChange(of: [model.tailnet, model.vm, model.source, model.nodeKey, model.readClientID,
+            .onChange(of: [model.tailnet, model.vm, model.source, model.readClientID,
                            model.readSecret, model.writeClientID, model.writeSecret]) { _ in model.configurationChanged() }
+        }
+    }
+
+    private func credentialField(_ label: String, placeholder: String, field: LiveModel.CredentialField,
+                                 text: Binding<String>) -> some View {
+        let revealed = model.revealedCredential == field
+        return LabeledContent(label) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if revealed {
+                    // Read-only: no cleartext editor, undo buffer, autocorrection,
+                    // clipboard action, hidden duplicate field or Keychain readback.
+                    Text(verbatim: text.wrappedValue)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.disabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityLabel(label + ", revealed")
+                        .accessibilityValue(text.wrappedValue)
+                } else {
+                    SecureField(placeholder, text: text)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel(label)
+                }
+                Button(revealed ? "Hide" : "Show") { model.toggleCredentialVisibility(field) }
+                    .frame(minWidth: 48)
+                    .accessibilityLabel((revealed ? "Hide " : "Show ") + label)
+                    .accessibilityHint(revealed ? "Mask this value and return to editing." : "Reveal only this entered value until hidden or the window becomes inactive.")
+                    .disabled(text.wrappedValue.isEmpty || model.busy)
+            }
+            .privacySensitive()
         }
     }
 }
