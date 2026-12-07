@@ -207,7 +207,7 @@ private actor PilotWire: HTTPTransport {
             if path == .nonPrintableToken {
                 // The real OAuth parser rejects decoded non-printable header material,
                 // before any authenticated policy GET, approval, validation or write.
-                await #expect(throws: LiveFailure.read) { try await controller.prepare(handoff: PilotFixture.handoff) }
+                await #expect(throws: LiveReadFailure(resource: .policy, phase: .oauth, cause: .invalidResponse)) { try await controller.prepare(handoff: PilotFixture.handoff) }
                 #expect(await wire.requests.count == 1)
                 #expect(await wire.remaining == 0); #expect(await wire.writeCount == 0)
                 #expect(await wire.storedPolicy == PilotFixture.base)

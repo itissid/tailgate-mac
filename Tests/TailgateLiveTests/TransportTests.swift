@@ -36,6 +36,29 @@ struct TransportTests {
         }
         #expect(throws: Never.self) { _ = try TailnetAPI(tailnet: "example.com") }
     }
+    @Test func readerFailuresIdentifyOAuthVersusGETWithoutEchoingPrivateMaterial() async throws {
+        let marker = "synthetic-private-marker-must-not-escape"
+        for inventory in [false, true] {
+            for oauth in [false, true] {
+                let failure = reply(marker, status: 403)
+                let wire = ScriptedWire(oauth ? [failure] : [token, failure])
+                let api = try TailnetAPI(tailnet: "example.invalid", transport: wire)
+                do {
+                    if inventory { _ = try await api.devices(using: credential) }
+                    else { _ = try await api.getPolicy(using: credential) }
+                    Issue.record("Expected a classified reader failure")
+                } catch {
+                    let message = error.localizedDescription
+                    #expect(message.contains(inventory ? "Device inventory read" : "Policy read"))
+                    #expect(message.contains(oauth ? "reader OAuth token request" : "authenticated GET"))
+                    #expect(message.contains("HTTP 403"))
+                    #expect(!message.contains(marker)); #expect(!message.contains("example.invalid"))
+                    #expect(!message.contains("fake-secret")); #expect(!message.contains("fake-token"))
+                }
+                #expect(await wire.requests.count == (oauth ? 1 : 2))
+            }
+        }
+    }
     @Test func strictStrongETags() {
         for etag in ["", "*", "W/\"v1\"", "v1", "\"\"", "\"v1\", \"v2\"", "\"x\r\ny\"", "\"a b\"", String(repeating:"x",count:300)] { #expect(!TailnetAPI.isStrongETag(etag)) }
         #expect(TailnetAPI.isStrongETag("\"opaque-v1\""))
@@ -57,7 +80,7 @@ struct TransportTests {
     @Test func readRejectsWeakMissingETagWrongMediaOrEmptyBody() async throws {
         for (body,headers) in [("{}",["etag":"W/\"v1\"","content-type":"application/hujson"]),("{}",["content-type":"application/hujson"]),("{}",["etag":"\"v1\"","content-type":"text/html"]),("",policyHeaders)] {
             let api = try TailnetAPI(tailnet:"example.com",transport:ScriptedWire([token,reply(body,headers:headers)]))
-            await #expect(throws:TailnetAPIError.invalidResponse) { try await api.getPolicy(using:credential) }
+            await #expect(throws: LiveReadFailure(resource: .policy, phase: .response, cause: .invalidResponse)) { try await api.getPolicy(using:credential) }
         }
     }
     @Test func validationSubmitsCompleteExactCandidate() async throws {
@@ -116,10 +139,10 @@ struct TransportTests {
     @Test func inventoryContinuationHeadersAndPartialStatusAreRejected() async throws {
         for headers in [["link":"<https://api.tailscale.com/page2>; rel=next"],["content-range":"items 0-9/100"],["x-next-page":"2"],["x-continuation-token":"opaque"],["x-pagination-total":"100"],["Link":"anything"]] {
             let api = try TailnetAPI(tailnet:"example.com",transport:ScriptedWire([token,reply("{\"devices\":[]}",headers:headers)]))
-            await #expect(throws:TailnetAPIError.invalidResponse) { try await api.devices(using:credential) }
+            await #expect(throws: LiveReadFailure(resource: .inventory, phase: .response, cause: .invalidResponse)) { try await api.devices(using:credential) }
         }
         let api = try TailnetAPI(tailnet:"example.com",transport:ScriptedWire([token,reply("{\"devices\":[]}",status:206)]))
-        await #expect(throws:TailnetAPIError.rejected(206)) { try await api.devices(using:credential) }
+        await #expect(throws: LiveReadFailure(resource: .inventory, phase: .get, cause: .http(.partialContent))) { try await api.devices(using:credential) }
     }
     @Test func staleWriteIsNeverRetried() async throws {
         let wire = ScriptedWire([token,reply("secret",status:412)])
@@ -143,13 +166,13 @@ struct TransportTests {
         #expect(!String(describing:credential).contains("fake-secret")); #expect(!String(reflecting:credential).contains("fake-secret"))
         #expect(!String(describing:Mirror(reflecting:credential).children.map{String(describing:$0.value)}).contains("fake-secret"))
         let wire = ScriptedWire([]), api = try TailnetAPI(tailnet:"example.com",transport:wire)
-        await #expect(throws:TailnetAPIError.invalidInput) { try await api.getPolicy(using:OAuthCredential(clientID:"id",secret:"bad\nsecret")) }
+        await #expect(throws: LiveReadFailure(resource: .policy, phase: .oauth, cause: .invalidCredentialInput)) { try await api.getPolicy(using:OAuthCredential(clientID:"id",secret:"bad\nsecret")) }
         #expect(await wire.requests.isEmpty)
     }
     @Test func rejectUnsupportedTokensBeforePolicyRequest() async throws {
         for body in [#"{"access_token":"unsafe\nheader","token_type":"Bearer","expires_in":3600}"#,#"{"access_token":"x","token_type":"Basic","expires_in":3600}"#,#"{"access_token":"x","token_type":"Bearer","expires_in":true}"#,#"{"access_token":"x","token_type":"Bearer","expires_in":3601}"#,#"{"access_token":"x","token_type":"Bearer","expires_in":3600,"scope":"all"}"#,#"{"access_token":"x","access_token":"y","token_type":"Bearer","expires_in":3600}"#] {
             let wire = ScriptedWire([reply(body)]), api = try TailnetAPI(tailnet:"example.com",transport:wire)
-            await #expect(throws:TailnetAPIError.invalidResponse) { try await api.getPolicy(using:credential) }
+            await #expect(throws: LiveReadFailure(resource: .policy, phase: .oauth, cause: .invalidResponse)) { try await api.getPolicy(using:credential) }
             #expect(await wire.requests.count == 1)
         }
     }
@@ -167,7 +190,7 @@ struct TransportTests {
         #expect(untagged[0].tags.isEmpty); #expect(untagged[0].nodeKey == "nodekey:" + key)
         for bad in ["{\"devices\":[\(row.replacingOccurrences(of: "[\"tag:api\"]", with: "null"))]}", "{}", "{\"devices\":[],\"next\":\"page2\"}","{\"devices\":[],\"devices\":[\(row)]}","{\"devices\":[\(row),\(row)]}","{\"devices\":[{}]}","{\"devices\":[\(row.replacingOccurrences(of:"true",with:"1"))]}","{\"devices\":[\(row.replacingOccurrences(of:"nodekey:" + key,with:""))]}"] {
             let api = try TailnetAPI(tailnet:"example.com",transport:ScriptedWire([token,reply(bad)]))
-            await #expect(throws:TailnetAPIError.invalidResponse) { try await api.devices(using:credential) }
+            await #expect(throws: LiveReadFailure(resource: .inventory, phase: .response, cause: .invalidResponse)) { try await api.devices(using:credential) }
         }
     }
     @Test func lookupInventoryUsesOnlyReaderScopeAndFixedInventoryEndpoint() async throws {
@@ -193,7 +216,7 @@ struct TransportTests {
     @Test func oversizedResponsesFailClosed() async throws {
         let response = HTTPResult(status:200,headers:policyHeaders,body:Data(repeating:123,count:TailnetAPI.maxResponse + 1))
         let api = try TailnetAPI(tailnet:"example.com",transport:ScriptedWire([token,.success(response)]))
-        await #expect(throws:TailnetAPIError.unavailable) { try await api.getPolicy(using:credential) }
+        await #expect(throws: LiveReadFailure(resource: .policy, phase: .get, cause: .invalidResponse)) { try await api.getPolicy(using:credential) }
     }
     @Test func ephemeralSessionDisablesAmbientState() {
         let cfg = BoundedRequest.configuration()

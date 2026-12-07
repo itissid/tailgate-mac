@@ -46,6 +46,56 @@ public enum TailnetAPIError: Error, Equatable, LocalizedError {
     }
 }
 
+/// Bounded operator diagnostic for a read. Never retains an underlying Error,
+/// request, response, URL, credential, or arbitrary HTTP code/server message.
+public struct LiveReadFailure: Error, Equatable, LocalizedError {
+    public enum Resource: String, Sendable { case policy, inventory }
+    public enum Phase: String, Sendable { case oauth, get, response, unconfirmed }
+    public enum HTTPStatus: Int, CaseIterable, Sendable {
+        case partialContent = 206
+        case badRequest = 400, unauthorized = 401, forbidden = 403, notFound = 404
+        case methodNotAllowed = 405, timeout = 408, conflict = 409, preconditionFailed = 412
+        case tooLarge = 413, unsupportedMedia = 415, unprocessable = 422, throttled = 429
+        case serverError = 500, badGateway = 502, unavailable = 503, gatewayTimeout = 504
+    }
+    public enum Cause: Equatable, Sendable {
+        case invalidCredentialInput, unavailable, invalidResponse, http(HTTPStatus?), unconfirmed
+    }
+    public let resource: Resource
+    public let phase: Phase
+    public let cause: Cause
+    public init(resource: Resource, phase: Phase, cause: Cause) {
+        self.resource = resource; self.phase = phase; self.cause = cause
+    }
+    public var errorDescription: String? {
+        let resourceName = resource == .policy ? "Policy read" : "Device inventory read"
+        let phaseName: String
+        switch phase {
+        case .oauth: phaseName = "reader OAuth token request"
+        case .get: phaseName = "authenticated GET"
+        case .response: phaseName = "response verification"
+        case .unconfirmed: phaseName = "stage unconfirmed"
+        }
+        let detail: String
+        switch cause {
+        case .invalidCredentialInput: detail = "The reader credential is outside supported input bounds."
+        case .unavailable: detail = "The request did not complete. This does not establish credential rejection."
+        case .invalidResponse: detail = "The response was unsafe, unsupported, or incomplete and was not accepted."
+        case .http(let status):
+            let code = status.map { " (HTTP \($0.rawValue))" } ?? ""
+            detail = "Tailscale did not accept this request" + code + "."
+        case .unconfirmed: detail = "The failure could not be classified safely."
+        }
+        return resourceName + " — " + phaseName + ": " + detail + " No automatic retry was made."
+    }
+
+    // Callers without an observed phase must not guess that credentialRejected
+    // means OAuth rejection: the old API also used it for GET 401/403.
+    static func unconfirmed(_ resource: Resource) -> Self {
+        .init(resource: resource, phase: .unconfirmed, cause: .unconfirmed)
+    }
+}
+
 /// Fixed-origin Tailscale operations only. This is not an agent-callable executor.
 /// The caller must enforce the signed, consumed, durable per-plan approval before `apply`.
 public struct TailnetAPI: Sendable {
@@ -63,9 +113,10 @@ public struct TailnetAPI: Sendable {
         self.tailnet = tailnet; self.transport = transport
     }
     public func getPolicy(using credential: OAuthCredential) async throws -> PolicySnapshot {
-        let response = try await authorized(method: "GET", suffix: "acl", body: nil, credential: credential)
-        try checkReadStatus(response.status)
-        return try snapshot(response)
+        let response = try await authorized(method: "GET", suffix: "acl", body: nil, credential: credential, readResource: .policy)
+        try checkReadStatus(response.status, readResource: .policy)
+        do { return try snapshot(response) }
+        catch { throw LiveReadFailure(resource: .policy, phase: .response, cause: .invalidResponse) }
     }
     /// Sends the exact complete candidate policy, not the diff or a tests-only array.
     public func validate(_ candidate: Data, using credential: OAuthCredential) async throws {
@@ -102,9 +153,9 @@ public struct TailnetAPI: Sendable {
         do { return try snapshot(response) }
         catch { throw TailnetAPIError.outcomeUnknown }
     }
-    private func inventoryRows(using credential: OAuthCredential) async throws -> [[String: Any]] {
-        let response = try await authorized(method: "GET", suffix: "devices?fields=all", body: nil, credential: credential, inventory: true)
-        try checkReadStatus(response.status)
+    private func inventoryRows(using credential: OAuthCredential, readResource: LiveReadFailure.Resource? = nil) async throws -> [[String: Any]] {
+        let response = try await authorized(method: "GET", suffix: "devices?fields=all", body: nil, credential: credential, inventory: true, readResource: readResource)
+        try checkReadStatus(response.status, readResource: readResource)
         guard !response.headers.keys.contains(where: Self.continuationHeader) else { throw TailnetAPIError.invalidResponse }
         guard let root = try? Self.object(response.body),
               Set(root.keys) == ["devices"], let rows = root["devices"] as? [[String: Any]], rows.count <= 10_000 else { throw TailnetAPIError.invalidResponse }
@@ -131,7 +182,11 @@ public struct TailnetAPI: Sendable {
         return result
     }
     public func devices(using credential: OAuthCredential) async throws -> [TailnetDevice] {
-        let rows = try await inventoryRows(using: credential)
+        do { return try parsedDevices(try await inventoryRows(using: credential, readResource: .inventory)) }
+        catch let failure as LiveReadFailure { throw failure }
+        catch { throw LiveReadFailure(resource: .inventory, phase: .response, cause: .invalidResponse) }
+    }
+    private func parsedDevices(_ rows: [[String: Any]]) throws -> [TailnetDevice] {
         var result = [TailnetDevice](), ids = Set<String>(), nodes = Set<String>(), keys = Set<String>()
         for row in rows {
             // Official device fixtures omit `tags` for user-owned/untagged nodes.
@@ -190,21 +245,43 @@ public struct TailnetAPI: Sendable {
               ["application/hujson", "application/json"].contains(type) else { throw TailnetAPIError.invalidResponse }
         return PolicySnapshot(bytes: response.body, etag: etag)
     }
-    private func checkReadStatus(_ status: Int) throws {
+    private func checkReadStatus(_ status: Int, readResource: LiveReadFailure.Resource? = nil) throws {
         guard status == 200 else {
+            if let readResource {
+                throw LiveReadFailure(resource: readResource, phase: .get, cause: .http(.init(rawValue: status)))
+            }
             if [401,403].contains(status) { throw TailnetAPIError.credentialRejected }
             throw TailnetAPIError.rejected(status)
         }
     }
-    private func authorized(method: String, suffix: String, body: Data?, credential: OAuthCredential, inventory: Bool = false) async throws -> HTTPResult {
+    private func authorized(method: String, suffix: String, body: Data?, credential: OAuthCredential, inventory: Bool = false,
+                            readResource: LiveReadFailure.Resource? = nil) async throws -> HTTPResult {
         let scope = inventory ? "devices:core:read" : "policy_file:read devices:core:read devices:posture_attributes:read"
-        let token = try await accessToken(credential, scope: scope)
+        let token: String
+        do { token = try await accessToken(credential, scope: scope, readResource: readResource) }
+        catch {
+            guard let readResource else { throw error }
+            throw Self.readFailure(error, resource: readResource, phase: .oauth)
+        }
         let request = makeRequest(method: method, suffix: suffix, body: body, token: token, inventory: inventory)
         do {
             let response = try await transport.send(request, limit: Self.maxResponse)
             guard response.body.count <= Self.maxResponse else { throw TailnetAPIError.invalidResponse }
             return response
-        } catch { throw TailnetAPIError.unavailable }
+        } catch {
+            if let readResource { throw Self.readFailure(error, resource: readResource, phase: .get) }
+            throw TailnetAPIError.unavailable
+        }
+    }
+    private static func readFailure(_ error: Error, resource: LiveReadFailure.Resource, phase: LiveReadFailure.Phase) -> LiveReadFailure {
+        if let failure = error as? LiveReadFailure { return failure }
+        let cause: LiveReadFailure.Cause
+        switch error {
+        case TailnetAPIError.invalidInput: cause = .invalidCredentialInput
+        case TailnetAPIError.invalidResponse, WireError.oversized, WireError.response, WireError.redirect: cause = .invalidResponse
+        default: cause = .unavailable
+        }
+        return LiveReadFailure(resource: resource, phase: phase, cause: cause)
     }
     private func makeRequest(method: String, suffix: String, body: Data?, etag: String? = nil, token: String, inventory: Bool = false) -> URLRequest {
         let url = URL(string: Self.origin + "/api/v2/tailnet/" + tailnet + "/" + suffix)!
@@ -216,7 +293,7 @@ public struct TailnetAPI: Sendable {
         if let etag { request.setValue(etag, forHTTPHeaderField: "If-Match") }
         return request
     }
-    private func accessToken(_ credential: OAuthCredential, scope: String) async throws -> String {
+    private func accessToken(_ credential: OAuthCredential, scope: String, readResource: LiveReadFailure.Resource? = nil) async throws -> String {
         guard (1...256).contains(credential.clientID.utf8.count), (1...4096).contains(credential.secret.utf8.count),
               [credential.clientID,credential.secret].allSatisfy({ $0.utf8.allSatisfy { (33...126).contains($0) } }) else { throw TailnetAPIError.invalidInput }
         var request = URLRequest(url: URL(string: Self.origin + "/api/v2/oauth/token")!, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 25)
@@ -228,8 +305,14 @@ public struct TailnetAPI: Sendable {
         request.httpBody = Data(fields.map { $0.0 + "=" + $0.1.addingPercentEncoding(withAllowedCharacters: allowed)! }.joined(separator: "&").utf8)
         let response: HTTPResult
         do { response = try await transport.send(request, limit: 16_384) }
-        catch { throw TailnetAPIError.unavailable }
-        guard response.status == 200 else { throw TailnetAPIError.credentialRejected }
+        catch {
+            if let readResource { throw Self.readFailure(error, resource: readResource, phase: .oauth) }
+            throw TailnetAPIError.unavailable
+        }
+        guard response.status == 200 else {
+            if let readResource { throw LiveReadFailure(resource: readResource, phase: .oauth, cause: .http(.init(rawValue: response.status))) }
+            throw TailnetAPIError.credentialRejected
+        }
         guard response.body.count <= 16_384, let value = try? Self.object(response.body),
               let token = value["access_token"] as? String, (1...8192).contains(token.utf8.count),
               token.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95,126,43,47,61].contains($0) }),

@@ -78,6 +78,8 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
     var inventory: [TailnetDevice] = []
     var validateFails = false
     var readFails = false
+    var policyFailure: Error?
+    var inventoryFailure: Error?
     var applyMode = ApplyMode.success
     var policiesRead = 0
     var inventoriesRead = 0
@@ -86,7 +88,9 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
     var onApply: (() -> Void)?
     var onWriterToken: (@MainActor () -> Void)?
     func getPolicy(using: OAuthCredential) async throws -> PolicySnapshot {
-        policiesRead += 1; if readFails { throw ControllerFault.interrupted }; return snapshot
+        policiesRead += 1
+        if let policyFailure { throw policyFailure }
+        if readFails { throw ControllerFault.interrupted }; return snapshot
     }
     func validate(_ candidate: Data, using: OAuthCredential) async throws {
         validated.append(candidate); if validateFails { throw TailnetAPIError.validationFailed }
@@ -108,8 +112,29 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
         }
     }
     func devices(using: OAuthCredential) async throws -> [TailnetDevice] {
-        inventoriesRead += 1; if readFails { throw ControllerFault.interrupted }; return inventory
+        inventoriesRead += 1
+        if let inventoryFailure { throw inventoryFailure }
+        if readFails { throw ControllerFault.interrupted }; return inventory
     }
+}
+
+// Scripted transport exercises the real token/GET/parser boundaries. Responses
+// and failure strings are wholly synthetic; no URLSession or live store is used.
+private actor PrepareFailureWire: HTTPTransport {
+    private var results: [Result<HTTPResult, Error>]
+    private(set) var requests: [URLRequest] = []
+    private(set) var writeCalls = 0
+    init(_ results: [Result<HTTPResult, Error>]) { self.results = results }
+    func send(_ request: URLRequest, limit: Int) async throws -> HTTPResult {
+        requests.append(request)
+        guard !results.isEmpty else { throw ControllerFault.interrupted }
+        return try results.removeFirst().get()
+    }
+    @MainActor func sendWrite(_ request: URLRequest, limit: Int, beforeDispatch: @escaping @MainActor () throws -> Void) async throws -> HTTPResult {
+        await attemptedWrite()
+        throw ControllerFault.interrupted
+    }
+    private func attemptedWrite() { writeCalls += 1 }
 }
 
 @MainActor struct ControllerTests {
@@ -543,9 +568,84 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
         await #expect(throws: LiveFailure.enrollment) { try await c.checkEnrollment() }
         #expect(api.policiesRead == before); #expect(api.submitted.isEmpty)
     }
+    @Test func prepareReaderPhaseFailuresNeverValidateSignReserveOrWrite() async throws {
+        let marker = "synthetic-private-reader-error-must-not-escape"
+        func response(_ body: Data, status: Int = 200, headers: [String: String] = [:]) -> Result<HTTPResult, Error> {
+            .success(.init(status: status, headers: headers, body: body))
+        }
+        let token = response(Data(#"{"access_token":"fake-reader-token","token_type":"Bearer","expires_in":3600}"#.utf8))
+        let policy = response(Compiler.fixturePolicy, headers: ["etag": "\"reader-fixture\"", "content-type": "application/hujson"])
+        for resource in [LiveReadFailure.Resource.policy, .inventory] {
+            for phase in [LiveReadFailure.Phase.oauth, .get, .response] {
+                var failures: [(Result<HTTPResult, Error>, LiveReadFailure.Cause)] = []
+                if phase == .response {
+                    failures.append((response(Data(marker.utf8)), .invalidResponse))
+                } else {
+                    failures.append((.failure(NSError(domain: marker, code: 7821, userInfo: [NSLocalizedDescriptionKey: marker])), .unavailable))
+                    for status in [401, 403, 404, 429, 500, 599] {
+                        failures.append((response(Data(marker.utf8), status: status), .http(.init(rawValue: status))))
+                    }
+                    if phase == .oauth { failures.append((response(Data(marker.utf8)), .invalidResponse)) }
+                }
+                for (failure, cause) in failures {
+                    var results: [Result<HTTPResult, Error>] = resource == .inventory ? [token, policy] : []
+                    if phase != .oauth { results.append(token) }
+                    results.append(failure)
+                    let wire = PrepareFailureWire(results), localTrust = ControllerTrust()
+                    let controller = LiveController(trust: localTrust, makeAPI: { try TailnetAPI(tailnet: $0, transport: wire) }, clock: { .now })
+                    try controller.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client",
+                                             readClientID: "synthetic-reader", readSecret: "synthetic-reader-secret",
+                                             writeClientID: "synthetic-writer", writeSecret: "synthetic-writer-secret")
+                    let expected = LiveReadFailure(resource: resource, phase: phase, cause: cause)
+                    do {
+                        _ = try await controller.prepare(proposal: Compiler.example)
+                        Issue.record("Expected a reader failure before candidate validation")
+                    } catch {
+                        #expect(error as? LiveReadFailure == expected)
+                        for text in [error.localizedDescription, String(describing: error), String(reflecting: error)] {
+                            for forbidden in [marker, ControllerFixture.tailnet, "fake-reader-token", "synthetic-reader-secret", "599"] {
+                                #expect(!text.contains(forbidden))
+                            }
+                        }
+                    }
+                    let requests = await wire.requests
+                    #expect(requests.count == results.count)
+                    #expect(!requests.contains { $0.url?.path.hasSuffix("/acl/validate") == true })
+                    #expect(!requests.contains { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/acl") == true })
+                    #expect(await wire.writeCalls == 0)
+                    #expect(localTrust.signed.isEmpty); #expect(localTrust.verified.isEmpty)
+                    #expect(localTrust.reservations.isEmpty); #expect(localTrust.slots["receipt"] == nil)
+                    #expect(localTrust.storeAttempts == 1) // Only the explicit fake setup.
+                }
+            }
+        }
+    }
+
+    @Test func unclassifiedReaderErrorsNeverGuessOAuthOrAcceptWrongResource() async throws {
+        for resource in [LiveReadFailure.Resource.policy, .inventory] {
+            let wrongResource: LiveReadFailure.Resource = resource == .policy ? .inventory : .policy
+            for error: Error in [ControllerFault.interrupted, TailnetAPIError.credentialRejected,
+                                 LiveReadFailure(resource: wrongResource, phase: .oauth, cause: .http(.forbidden))] {
+                let localTrust = ControllerTrust(), localAPI = ControllerAPI()
+                if resource == .policy { localAPI.policyFailure = error } else { localAPI.inventoryFailure = error }
+                let c = LiveController(trust: localTrust, makeAPI: { _ in localAPI }, clock: { .now })
+                try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client",
+                                readClientID: "synthetic-reader", readSecret: "synthetic-reader-secret",
+                                writeClientID: "synthetic-writer", writeSecret: "synthetic-writer-secret")
+                await #expect(throws: LiveReadFailure(resource: resource, phase: .unconfirmed, cause: .unconfirmed)) {
+                    try await c.prepare(proposal: Compiler.example)
+                }
+                #expect(localAPI.policiesRead == 1)
+                #expect(localAPI.inventoriesRead == (resource == .policy ? 0 : 1))
+                #expect(localAPI.validated.isEmpty); #expect(localAPI.submitted.isEmpty)
+                #expect(localTrust.signed.isEmpty); #expect(localTrust.reservations.isEmpty)
+            }
+        }
+    }
+
     @Test func readFailureAndMissingReceiptsNeverProduceWrites() async throws {
         let c = try configured(); api.readFails = true
-        await #expect(throws: LiveFailure.read) { try await c.prepare(proposal: Compiler.example) }
+        await #expect(throws: LiveReadFailure(resource: .policy, phase: .unconfirmed, cause: .unconfirmed)) { try await c.prepare(proposal: Compiler.example) }
         api.readFails = false
         await #expect(throws: LiveFailure.noReceipt) { try await c.reconcile() }
         await #expect(throws: LiveFailure.noReceipt) { try await c.checkEnrollment() }

@@ -187,7 +187,16 @@ private struct Receipt: Codable {
         guard let mode = try? Compiler.preflightLive(proposal: proposal, vm: c.vm, source: c.source) else { throw LiveFailure.invalid }
         guard mode == "browser" else { throw LiveFailure.keyDisabled }
         let base: PolicySnapshot, devices: [TailnetDevice]
-        do { base = try await api.getPolicy(using: c.reader); devices = try await api.devices(using: c.reader) } catch { throw LiveFailure.read }
+        do { base = try await api.getPolicy(using: c.reader) }
+        catch {
+            guard let failure = error as? LiveReadFailure, failure.resource == .policy else { throw LiveReadFailure.unconfirmed(.policy) }
+            throw failure
+        }
+        do { devices = try await api.devices(using: c.reader) }
+        catch {
+            guard let failure = error as? LiveReadFailure, failure.resource == .inventory else { throw LiveReadFailure.unconfirmed(.inventory) }
+            throw failure
+        }
         let p = try compile(proposal, base.bytes, devices, c)
         do { try await api.validate(p.candidate, using: c.reader) } catch { throw LiveFailure.validation }
         guard epoch == generation else { throw LiveFailure.obsolete }
