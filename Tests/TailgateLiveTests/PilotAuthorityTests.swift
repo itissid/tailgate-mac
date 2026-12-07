@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 import Testing
 @testable import TailgateLive
 
@@ -21,7 +22,7 @@ private enum PilotPublicVector {
     static let digest = Data(repeating: 7, count: 32)
 }
 
-@MainActor private final class PilotMemoryItems: PilotAuthorityStorage {
+@MainActor private final class PilotMemoryItems: PilotAuthorityStorage, PilotStoreDiagnosticProviding {
     var values: [String: Data] = [:]
     var reads: [String] = []
     var writes: [String] = []
@@ -29,8 +30,11 @@ private enum PilotPublicVector {
     var failAt: Int?
     var failAfterMutation = false
     var beforeAdd: ((String) throws -> Void)?
+    var savedSetupStoreDiagnostic = PilotStoreDiagnostic()
+    var readFailure: Error?
     func get(_ slot: String) throws -> Data {
         reads.append(slot)
+        if let readFailure { throw readFailure }
         guard let value = values[slot] else { throw MacTrustError.missing }
         return value
     }
@@ -83,6 +87,84 @@ private enum PilotPublicVector {
         let authority = PilotAuthority(items: items, keys: keys)
         try authority.store(slot: "configuration", value: Data("synthetic-writer-configuration".utf8))
         return (authority, items, keys)
+    }
+
+    @Test func savedSetupAfterUpdateReadDenialReportsOnlyClosedMetadataWithoutChangingReads() throws {
+        let (_, items, keys) = try enrolled()
+        let oldValues = items.values, oldWrites = items.writes, oldEnrollments = keys.enrollments
+        let updatedAuthority = PilotAuthority(items: items, keys: keys)
+        items.reads = []
+        items.savedSetupStoreDiagnostic.begin(.persistedACL)
+        items.savedSetupStoreDiagnostic.note(.applicationMismatch)
+        items.readFailure = MacTrustError.unavailable
+        #expect(throws: MacTrustError.unavailable) { try updatedAuthority.load(slot: "configuration") }
+        let diagnostic = try #require(updatedAuthority.savedSetupReadFailure)
+        #expect(diagnostic == .store(items.savedSetupStoreDiagnostic))
+        #expect(diagnostic.localizedDescription.contains("persisted-acl:unconfirmed:application-mismatch"))
+        #expect(diagnostic.localizedDescription.contains("stored application authorization did not match"))
+        #expect(!diagnostic.localizedDescription.contains("configuration"))
+        #expect(!diagnostic.localizedDescription.contains("pilot-setup"))
+        #expect(!diagnostic.localizedDescription.contains("synthetic-writer"))
+        #expect(items.reads.count == 1 && items.values == oldValues && items.writes == oldWrites)
+        #expect(keys.enrollments == oldEnrollments && keys.signatures == 0)
+        items.reads = []
+        let controller = LiveController(trust: updatedAuthority, makeAPI: { _ in
+            Issue.record("Saved setup check must not construct an API")
+            throw MacTrustError.unavailable
+        }, clock: { .now })
+        #expect(throws: diagnostic) { try controller.configured() }
+        #expect(items.reads.count == 1 && items.values == oldValues && items.writes == oldWrites)
+        items.readFailure = nil
+        #expect(try updatedAuthority.load(slot: "configuration") == Data("synthetic-writer-configuration".utf8))
+        #expect(updatedAuthority.savedSetupReadFailure == nil)
+        #expect(items.values == oldValues && items.writes == oldWrites)
+    }
+
+    @Test func savedSetupDenialStatusIsAllowlistedAndUnderlyingErrorsNeverEscape() throws {
+        struct PrivateFailure: Error, CustomStringConvertible {
+            var description: String { "private-sentinel-must-not-escape" }
+        }
+        let items = PilotMemoryItems(), keys = PilotVectorKeys()
+        let authority = PilotAuthority(items: items, keys: keys)
+        for code in [errSecAuthFailed, errSecInteractionNotAllowed, OSStatus(-987654)] {
+            items.reads = []
+            items.savedSetupStoreDiagnostic.begin(.itemRead)
+            try? items.savedSetupStoreDiagnostic.check(code)
+            items.readFailure = PrivateFailure()
+            #expect(throws: PrivateFailure.self) { try authority.load(slot: "configuration") }
+            let diagnostic = try #require(authority.savedSetupReadFailure)
+            #expect(diagnostic.category == .storeRead)
+            #expect(diagnostic.localizedDescription.contains(code == -987654 ? "item-read:other" : "item-read:\(code)"))
+            #expect(!diagnostic.localizedDescription.contains("-987654"))
+            #expect(diagnostic.localizedDescription.contains("access was denied") == (code != -987654))
+            #expect(!String(reflecting: diagnostic).contains("private-sentinel"))
+            #expect(items.reads.count == 1 && items.writes.isEmpty)
+        }
+        #expect(keys.enrollments == 0 && keys.signatures == 0)
+    }
+
+    @Test func incompleteOrCorruptAuthorityNeverReportsSetupMissingOrStoresAnErrorPayload() throws {
+        for mode in 0...3 {
+            let (_, items, keys) = try enrolled()
+            switch mode {
+            case 0: items.values.removeValue(forKey: "pilot-enrolled-v1")
+            case 1: items.values[head] = Data("fixture-bad-head".utf8)
+            case 2: items.values["pilot-journal-anchor-0"] = Data([0])
+            default: items.values["configuration"] = Data("fixture-mutated-value".utf8)
+            }
+            let oldValues = items.values, oldWrites = items.writes
+            let authority = PilotAuthority(items: items, keys: keys)
+            do { _ = try authority.load(slot: "configuration"); Issue.record("Corruption unexpectedly accepted") }
+            catch { #expect((error as? MacTrustError) != .missing) }
+            #expect(authority.savedSetupReadFailure == .authority)
+            #expect(items.values == oldValues && items.writes == oldWrites)
+            #expect(keys.enrollments == 1 && keys.signatures == 0)
+        }
+        let items = PilotMemoryItems(), keys = PilotVectorKeys()
+        let authority = PilotAuthority(items: items, keys: keys)
+        #expect(throws: MacTrustError.missing) { try authority.load(slot: "configuration") }
+        #expect(authority.savedSetupReadFailure == nil)
+        #expect(items.writes.isEmpty && keys.enrollments == 0)
     }
 
     @Test func pristineReadsDoNotEnrollAndApprovalCannotCreateState() async throws {

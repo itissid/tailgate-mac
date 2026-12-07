@@ -187,7 +187,7 @@ import UniformTypeIdentifiers
     }
 
     private func safeMessage(_ error: Error, fallback: String) -> String {
-        (error as? LiveReadFailure)?.errorDescription ?? (error as? LiveFailure)?.errorDescription ?? fallback
+        (error as? SavedSetupReadFailure)?.errorDescription ?? (error as? LiveReadFailure)?.errorDescription ?? (error as? LiveFailure)?.errorDescription ?? fallback
     }
 
     private func clearCredentials() {

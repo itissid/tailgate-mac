@@ -131,9 +131,24 @@ private struct Receipt: Codable {
         try stored.validate()
     }
     public func configured() throws -> Bool {
-        do { try verifyStoredConfiguration(); return true }
+        let bytes: Data
+        do { bytes = try trust.load(slot: "configuration") }
         catch MacTrustError.missing { return false }
-        catch { throw LiveFailure.setupReadUnconfirmed }
+        catch {
+            // Use only the snapshot from this existing read. No probing/fallbacks.
+            if let failure = (trust as? SavedSetupReadDiagnosing)?.savedSetupReadFailure { throw failure }
+            switch error as? MacTrustError {
+            case .keyChanged?, .unresolvedIntent?: throw SavedSetupReadFailure.authority
+            case .unavailable?, .untrustedApplication?: throw SavedSetupReadFailure.store(nil)
+            default: throw SavedSetupReadFailure.unconfirmed
+            }
+        }
+        let stored: Configuration
+        do { stored = try JSONDecoder().decode(Configuration.self, from: bytes) }
+        catch { throw SavedSetupReadFailure.encoding }
+        do { try stored.validate() }
+        catch { throw SavedSetupReadFailure.validation(error) }
+        return true
     }
     public func configure(tailnet: String, vm: String, source: String, readClientID: String, readSecret: String, writeClientID: String, writeSecret: String) throws {
         try start(); defer { busy = false }; discard(); try clearJournal()

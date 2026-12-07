@@ -68,9 +68,11 @@ extension PilotItems: PilotAuthorityStorage {}
 /// (including setup and future anchors) is indistinguishable from a fresh install
 /// or an older consistent snapshot. PilotItems must protect records from the
 /// caller; independent nonrollbackable evidence is needed to defeat that threat.
-@MainActor public final class PilotAuthority: LocalTrust, LookupTrust {
+@MainActor public final class PilotAuthority: LocalTrust, LookupTrust, SavedSetupReadDiagnosing {
     private let items: PilotAuthorityStorage
     private let keys: PilotAuthorityKeys
+    private(set) var savedSetupReadFailure: SavedSetupReadFailure?
+    private var observingSavedSetupRead = false
     private static let setupSlot = "pilot-setup-v1"
     private static let enrolledSlot = "pilot-enrolled-v1"
     private static let keySlot = "pilot-wrapped-key-v1"
@@ -147,8 +149,19 @@ extension PilotItems: PilotAuthorityStorage {}
         do { return try JSONDecoder().decode(type, from: bytes) }
         catch { throw MacTrustError.unavailable }
     }
+    private func readItem(_ slot: String) throws -> Data {
+        do { return try items.get(slot) }
+        catch {
+            // Missing may be expected by optional(); incomplete authority remains
+            // an integrity failure when load() catches the eventual invariant.
+            if observingSavedSetupRead, (error as? MacTrustError) != .missing {
+                savedSetupReadFailure = .store((items as? PilotStoreDiagnosticProviding)?.savedSetupStoreDiagnostic)
+            }
+            throw error
+        }
+    }
     private func optional(_ slot: String) throws -> Data? {
-        do { return try items.get(slot) } catch MacTrustError.missing { return nil }
+        do { return try readItem(slot) } catch MacTrustError.missing { return nil }
     }
     private func intentSlot(_ id: UUID) -> String { "pilot-intent-" + id.uuidString.lowercased() }
     private func resultSlot(_ id: UUID) -> String { "pilot-result-" + id.uuidString.lowercased() }
@@ -170,7 +183,7 @@ extension PilotItems: PilotAuthorityStorage {}
     private func checkedState() throws -> State {
         guard let enrollmentBytes = try optional(Self.enrolledSlot) else { throw MacTrustError.keyChanged }
         let enrollment = try decode(Enrollment.self, enrollmentBytes)
-        let setupBytes = try items.get(Self.setupSlot)
+        let setupBytes = try readItem(Self.setupSlot)
         let setup = try decode(Setup.self, setupBytes)
         guard setup.version == 1, configurationSlot(setup.slot), setup.digest.count == 32,
               hash(setupBytes) == enrollment.setupHash else { throw MacTrustError.unavailable }
@@ -178,10 +191,10 @@ extension PilotItems: PilotAuthorityStorage {}
               (1...32_768).contains(wrapped.count), pin.count == 65, pin.first == 4,
               hash(wrapped) == enrollment.wrappedHash, hash(pin) == enrollment.pinHash,
               (try? P256.Signing.PublicKey(x963Representation: pin)) != nil else { throw MacTrustError.keyChanged }
-        let headBytes = try items.get(Self.headSlot), head = try decode(Head.self, headBytes)
+        let headBytes = try readItem(Self.headSlot), head = try decode(Head.self, headBytes)
         guard head.revision < UInt64.max, head.tip.count <= 100_000,
-              try items.get(anchorSlot(0)) == enrollment.initialHeadHash,
-              try items.get(anchorSlot(head.revision)) == hash(headBytes),
+              try readItem(anchorSlot(0)) == enrollment.initialHeadHash,
+              try readItem(anchorSlot(head.revision)) == hash(headBytes),
               try optional(anchorSlot(head.revision + 1)) == nil,
               head.configurations[setup.slot] == setup.digest,
               !head.configurations.isEmpty else { throw MacTrustError.unresolvedIntent }
@@ -193,7 +206,7 @@ extension PilotItems: PilotAuthorityStorage {}
         var tip = head.tip, history: [UUID: Result] = [:]
         while tip.count > 0 {
             guard let id = tip.id, history[id] == nil else { throw MacTrustError.unresolvedIntent }
-            let intentBytes = try items.get(intentSlot(id)), resultBytes = try items.get(resultSlot(id))
+            let intentBytes = try readItem(intentSlot(id)), resultBytes = try readItem(resultSlot(id))
             let intent = try decode(Intent.self, intentBytes), result = try decode(Result.self, resultBytes)
             guard intent.id == id, intent.digest.count == 32, intent.previous.count == tip.count - 1,
                   result.id == id, result.digest == intent.digest, result.intentHash == hash(intentBytes),
@@ -209,10 +222,10 @@ extension PilotItems: PilotAuthorityStorage {}
         }
         if let pending = head.pending {
             guard pending.kind == "intent", active == pending, history[pending.id] == nil else { throw MacTrustError.unresolvedIntent }
-            let bytes = try items.get(intentSlot(pending.id)), intent = try decode(Intent.self, bytes)
+            let bytes = try readItem(intentSlot(pending.id)), intent = try decode(Intent.self, bytes)
             guard intent.id == pending.id, intent.digest == pending.digest, intent.previous == head.tip else { throw MacTrustError.unresolvedIntent }
             if let commitment = head.pendingResult {
-                let resultBytes = try items.get(resultSlot(pending.id))
+                let resultBytes = try readItem(resultSlot(pending.id))
                 let result = try decode(Result.self, resultBytes)
                 guard hash(resultBytes) == commitment, result.id == pending.id, result.digest == pending.digest,
                       result.intentHash == hash(bytes), validOutcome(result.outcome) else { throw MacTrustError.unresolvedIntent }
@@ -286,12 +299,29 @@ extension PilotItems: PilotAuthorityStorage {}
     }
     public func load(slot: String) throws -> Data {
         guard configurationSlot(slot) || slot == "receipt" else { throw MacTrustError.invalidInput }
+        savedSetupReadFailure = nil
+        observingSavedSetupRead = slot == "configuration"
+        defer { observingSavedSetupRead = false }
         // Only the writer's configured() check can report a wholly pristine store.
         // In particular a lookup request must not probe configuration for absence.
-        if slot == "configuration", try pristine() { throw MacTrustError.missing }
-        let state = try state()
-        if configurationSlot(slot) { return try credential(slot, in: state) }
-        return try items.get(slot)
+        if slot == "configuration" {
+            do {
+                if try pristine() { throw MacTrustError.missing }
+            } catch {
+                if savedSetupReadFailure == nil, (error as? MacTrustError) != .missing {
+                    savedSetupReadFailure = .authority
+                }
+                throw error
+            }
+        }
+        do {
+            let state = try state()
+            if configurationSlot(slot) { return try credential(slot, in: state) }
+            return try readItem(slot)
+        } catch {
+            if observingSavedSetupRead, savedSetupReadFailure == nil { savedSetupReadFailure = .authority }
+            throw error
+        }
     }
     public func sign(message: Data, reason: String) async throws -> Data {
         guard (1...1_048_576).contains(message.count), (1...180).contains(reason.utf8.count),
@@ -334,7 +364,7 @@ extension PilotItems: PilotAuthorityStorage {}
         _ = try credential("configuration", in: state)
         guard let lease = state.active, lease.kind == "intent", lease.id == id,
               state.head.pending == lease, state.head.pendingResult == nil else { throw MacTrustError.replay }
-        let bytes = try items.get(intentSlot(id))
+        let bytes = try readItem(intentSlot(id))
         let result = try encode(Result(id: id, digest: lease.digest, intentHash: hash(bytes), outcome: outcome))
         // Commit the result hash BEFORE adding the immutable result. A crash or
         // missing result then blocks, rather than letting unknown become applied.

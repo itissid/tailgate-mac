@@ -309,6 +309,13 @@ struct PilotStoreDiagnostic {
         try PilotStoreRules.check(status)
     }
 
+    // Bounded hints for the signed setup-opening UI; no status/error payloads.
+    var accessWasDenied: Bool {
+        [errSecAuthFailed, errSecInteractionNotAllowed, errSecInteractionRequired, errSecUserCanceled]
+            .contains(where: { $0 == status })
+    }
+    var applicationDidNotMatch: Bool { aclFailure == .applicationMismatch }
+
     var suffix: String {
         let code: String
         switch status {

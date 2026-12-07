@@ -188,7 +188,7 @@ private actor PrepareFailureWire: HTTPTransport {
     @Test func invalidLegacyPinCannotClaimConfiguredOrContactTailscale() throws {
         trust.slots["configuration"] = try legacyConfiguration(node: "fixture-invalid-pin")
         let c = controller()
-        #expect(throws: LiveFailure.setupReadUnconfirmed) { try c.configured() }
+        #expect(throws: SavedSetupReadFailure.validation(LiveFailure.setupNodeKey)) { try c.configured() }
         #expect(trust.storeAttempts == 0)
         #expect(api.policiesRead == 0 && api.inventoriesRead == 0)
         #expect(api.validated.isEmpty && api.submitted.isEmpty && trust.signed.isEmpty)
@@ -279,17 +279,59 @@ private actor PrepareFailureWire: HTTPTransport {
         #expect(trust.storeAttempts == 1 && trust.loadAttempts == 0)
         #expect(api.policiesRead == 0 && api.submitted.isEmpty && trust.signed.isEmpty)
     }
+    @Test func savedSetupFailureIdentifiesDecodeVersusLocalValidationWithoutExtraReads() throws {
+        let c = controller()
+        trust.slots["configuration"] = Data("fixture-corrupt-record".utf8)
+        do { _ = try c.configured(); Issue.record("Malformed setup unexpectedly accepted") }
+        catch { #expect(error.localizedDescription.contains("encoding")) }
+        trust.slots["configuration"] = try legacyConfiguration(node: "fixture-invalid-pin")
+        do { _ = try c.configured(); Issue.record("Invalid setup unexpectedly accepted") }
+        catch { #expect(error.localizedDescription.contains("local validation")) }
+        #expect(trust.loadAttempts == 2 && trust.storeAttempts == 0)
+        #expect(api.policiesRead == 0 && api.inventoriesRead == 0 && api.validated.isEmpty && api.submitted.isEmpty)
+        #expect(trust.signed.isEmpty && trust.verified.isEmpty && trust.reservations.isEmpty)
+    }
+
+    @Test func savedFieldValidationReportsOnlyFixedFieldCategory() throws {
+        let original = try JSONSerialization.jsonObject(with: legacyConfiguration(node: nil)) as! [String: Any]
+        let variants: [(String, String, LiveFailure)] = [
+            ("vm", "private-invalid-label!", .setupVM),
+            ("source", "private-invalid-source", .setupSource),
+            ("tailnet", "https://private-invalid.invalid", .setupTailnet),
+            ("readID", "private invalid reader", .setupReadIDCharacters),
+            ("readSecret", "private invalid reader material", .setupReadSecretCharacters),
+            ("writeID", "private invalid writer", .setupWriteIDCharacters),
+            ("writeSecret", "private invalid writer material", .setupWriteSecretCharacters)
+        ]
+        for (field, value, failure) in variants {
+            var object = original; object[field] = value
+            trust.slots["configuration"] = try JSONSerialization.data(withJSONObject: object)
+            do { _ = try controller().configured(); Issue.record("Invalid saved field unexpectedly accepted") }
+            catch {
+                #expect(error as? SavedSetupReadFailure == .validation(failure))
+                #expect(!error.localizedDescription.contains(value))
+                #expect(!String(reflecting: error).contains(value))
+            }
+        }
+        #expect(trust.loadAttempts == variants.count && trust.storeAttempts == 0)
+        #expect(api.policiesRead == 0 && api.inventoriesRead == 0 && api.validated.isEmpty && api.submitted.isEmpty)
+        #expect(trust.signed.isEmpty && trust.reservations.isEmpty)
+    }
+
     @Test func unreadableOrMalformedSavedSetupNeverClaimsAbsentOrComplete() throws {
         let c = controller()
         trust.loadFailure = MacTrustError.missing
         #expect(try c.configured() == false)
-        for failure in [MacTrustError.unavailable, .keyChanged, .unresolvedIntent, .replay] {
+        for (failure, expected): (MacTrustError, SavedSetupReadFailure) in [
+            (.unavailable, .store(nil)), (.keyChanged, .authority),
+            (.unresolvedIntent, .authority), (.replay, .unconfirmed)
+        ] {
             trust.loadFailure = failure
-            #expect(throws: LiveFailure.setupReadUnconfirmed) { try c.configured() }
+            #expect(throws: expected) { try c.configured() }
         }
         trust.loadFailure = nil
         trust.slots["configuration"] = Data("fixture-corrupt-record".utf8)
-        #expect(throws: LiveFailure.setupReadUnconfirmed) { try c.configured() }
+        #expect(throws: SavedSetupReadFailure.encoding) { try c.configured() }
         trust.slots["configuration"] = try legacyConfiguration(node: nil)
         #expect(try c.configured())
         trust.storeFailure = MacTrustError.alreadyProvisioned
@@ -347,7 +389,12 @@ private actor PrepareFailureWire: HTTPTransport {
             #expect(!error.localizedDescription.contains("fixture-reader-material"))
         }
         trust.loadFailure = PrivateFailure()
-        #expect(throws: LiveFailure.setupReadUnconfirmed) { try controller().configured() }
+        do { _ = try controller().configured(); Issue.record("Read unexpectedly succeeded") }
+        catch {
+            #expect(error as? SavedSetupReadFailure == .unconfirmed)
+            #expect(!error.localizedDescription.contains("fixture-private-error-not-for-status"))
+            #expect(!String(reflecting: error).contains("fixture-private-error-not-for-status"))
+        }
         #expect(api.policiesRead == 0 && api.submitted.isEmpty)
     }
     @Test func exactDisplayedReviewIsSignedAndOnlyReviewedBodyPostedOnce() async throws {
