@@ -1,0 +1,30 @@
+name: Manual macOS check
+
+# No automatic triggers. Run only when a separate clean Mac would be useful.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.repository == 'itissid/tailgate-mac' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/stable-helper')
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check publication privacy
+        run: python3 -I -B Scripts/check-public.py
+      - name: Build release executables
+        run: swift build -c release --disable-automatic-resolution
+      - name: Run offline Swift tests
+        run: swift test --disable-automatic-resolution
+      - name: Run privacy and packaging tests
+        run: python3 -I -B -m unittest discover -s Tests/Privacy
