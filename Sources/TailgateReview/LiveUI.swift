@@ -71,9 +71,15 @@ import UniformTypeIdentifiers
                 self.active = true
                 self.isConfigured = ready
                 self.setupExpanded = !ready
-                self.status = ready
-                    ? "Trusted live session opened with saved setup. No policy request has been sent."
-                    : "Trusted live session opened without saved setup. Complete private setup before preparing a proposal. No policy request has been sent."
+                if self.usesHelper {
+                    self.status = ready
+                        ? "Helper-owned setup is available. No credentials were read back into this form. Choose Check policy read to contact Tailscale. Policy writes are disabled."
+                        : "No helper-owned setup exists. Enter all seven fields privately to create it once. No migration of old setup or network request will occur. Policy writes are disabled."
+                } else {
+                    self.status = ready
+                        ? "Trusted live session opened with saved setup. No policy request has been sent."
+                        : "Trusted live session opened without saved setup. Complete private setup before preparing a proposal. No policy request has been sent."
+                }
             } catch {
                 opened?.close()
                 guard self.epoch == currentEpoch, !Task.isCancelled else { return }
@@ -87,7 +93,7 @@ import UniformTypeIdentifiers
 
     func saveConfiguration() {
         remaskCredentials()
-        guard !busy, completeSetup, controller != nil else { return }
+        guard !busy, completeSetup, controller != nil, !(usesHelper && isConfigured) else { return }
         invalidateReview()
         let setup = HelperSetupPayload(tailnet: tailnet, proposalLabel: vm, sourceTag: source,
                                        readClientID: readClientID, readSecret: readSecret,
@@ -126,7 +132,9 @@ import UniformTypeIdentifiers
         clearCredentials()
         setupExpanded = false
         isConfigured = true
-        status = "Configuration saved to the app's private Keychain storage. Credential fields have been cleared. No policy request was sent."
+        status = usesHelper
+            ? "Helper-owned setup save confirmed. Credential fields have been cleared. No old setup was migrated and no policy request was sent. Policy writes remain disabled."
+            : "Configuration saved to the app's private Keychain storage. Credential fields have been cleared. No policy request was sent."
     }
 
     private func setupFailed(_ error: Error) {
@@ -154,7 +162,7 @@ import UniformTypeIdentifiers
     }
 
     func loadPilotExample() {
-        guard !busy, isConfigured, controller != nil else { return }
+        guard !usesHelper, !busy, isConfigured, controller != nil else { return }
         invalidateReview()
         start { [weak self] backend, currentEpoch in
             do {
@@ -174,7 +182,7 @@ import UniformTypeIdentifiers
     }
 
     func importHandoff() {
-        guard !busy else { return }
+        guard !usesHelper, !busy else { return }
         invalidateReview()
         importedHandoff = nil
         importedPurpose = nil
@@ -239,7 +247,17 @@ import UniformTypeIdentifiers
     }
 
     private func safeMessage(_ error: Error, fallback: String) -> String {
-        (error as? PolicyUIStatusFailure)?.errorDescription ?? (error as? HelperXPCFailure)?.errorDescription ?? (error as? SavedSetupReadFailure)?.errorDescription ?? (error as? LiveReadFailure)?.errorDescription ?? (error as? LiveFailure)?.errorDescription ?? fallback
+        // Only these closed diagnostics are allowed into operator-visible text.
+        // Never render arbitrary LocalizedError/Foundation/server descriptions.
+        switch error {
+        case let failure as HelperReaderFailure: return failure.errorDescription ?? fallback
+        case let failure as PolicyUIStatusFailure: return failure.errorDescription ?? fallback
+        case let failure as HelperXPCFailure: return failure.errorDescription ?? fallback
+        case let failure as SavedSetupReadFailure: return failure.errorDescription ?? fallback
+        case let failure as LiveReadFailure: return failure.errorDescription ?? fallback
+        case let failure as LiveFailure: return failure.errorDescription ?? fallback
+        default: return fallback
+        }
     }
 
     private func clearCredentials() {
@@ -270,7 +288,7 @@ import UniformTypeIdentifiers
     }
 
     func prepare() {
-        guard !busy, isConfigured, !proposal.isEmpty else { return }
+        guard !usesHelper, !busy, isConfigured, !proposal.isEmpty else { return }
         invalidateReview()
         let input = Data(proposal.utf8), handoff = importedHandoff
         status = "Reading the current policy and checking this candidate. No policy write is authorized."
@@ -293,7 +311,7 @@ import UniformTypeIdentifiers
     }
 
     func approve() {
-        guard !busy, let approved = review else { return }
+        guard !usesHelper, !busy, let approved = review else { return }
         // Keep the exact plan visible while the biometric prompt is active. The
         // busy guard prevents another action; the controller consumes authorization.
         status = "Awaiting fresh Touch ID approval for the reviewed request."
@@ -322,8 +340,24 @@ import UniformTypeIdentifiers
         }
     }
 
+    func checkPolicyRead() {
+        guard usesHelper, !busy, active, isConfigured else { return }
+        remaskCredentials()
+        status = "Checking reader authentication and fetching the current policy. No writer authentication or policy write will be requested."
+        start { [weak self] backend, currentEpoch in
+            do {
+                let result = try await backend.checkPolicyRead()
+                guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
+                self.status = result
+            } catch {
+                guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
+                self.status = self.safeMessage(error, fallback: "Policy read was not confirmed. No policy write or automatic retry was made.")
+            }
+        }
+    }
+
     func reconcile() {
-        guard !busy, isConfigured else { return }
+        guard !usesHelper, !busy, isConfigured else { return }
         invalidateReview()
         status = "Reconciling the last operation using read-only requests. No retry will be sent."
         start { [weak self] controller, currentEpoch in
@@ -352,7 +386,9 @@ import UniformTypeIdentifiers
         task = nil
         active = false
         isConfigured = false
-        status = "Live session closed and pending review invalidated. Any uncertain prior write must be reconciled before another write."
+        status = usesHelper
+            ? "Private setup session closed. Entered credentials were cleared. Policy writes remain disabled."
+            : "Live session closed and pending review invalidated. Any uncertain prior write must be reconciled before another write."
     }
 }
 
@@ -364,12 +400,16 @@ import UniformTypeIdentifiers
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Tailgate / Live policy review").font(.title2.bold())
+                Text(model.usesHelper ? "Tailgate / Private setup" : "Tailgate / Live policy review").font(.title2.bold())
                 Spacer()
-                Button("Import agent proposal…") { model.importHandoff() }
-                    .disabled(model.busy)
+                if !model.usesHelper {
+                    Button("Import agent proposal…") { model.importHandoff() }
+                        .disabled(model.busy)
+                }
             }
-            Text("This mode can change your real tailnet. The agent may propose; only this trusted Mac app can execute an approved write.")
+            Text(model.usesHelper
+                 ? "Helper-owned setup; no migration; policy writes disabled. Saving is local only. Only Check policy read contacts Tailscale, using the reader client."
+                 : "This mode can change your real tailnet. The agent may propose; only this trusted Mac app can execute an approved write.")
                 .foregroundStyle(.secondary)
             if let purpose = model.importedPurpose {
                 GroupBox("UNTRUSTED AGENT CONTEXT — not authorization") {
@@ -382,8 +422,10 @@ import UniformTypeIdentifiers
             if model.active {
                 liveContents
             } else {
-                Text("Open a trusted session only when you are ready to use this Mac's private configuration. A development or incorrectly signed build is expected to refuse.")
-                Button("Open trusted live session…") { model.activate() }
+                Text(model.usesHelper
+                     ? "Open the signed helper to check whether its own private setup exists. Old app records are left untouched. Unreadable setup is not treated as missing and cannot be replaced here."
+                     : "Open a trusted session only when you are ready to use this Mac's private configuration. A development or incorrectly signed build is expected to refuse.")
+                Button(model.usesHelper ? "Open private setup…" : "Open trusted live session…") { model.activate() }
                     .disabled(model.busy)
                 Spacer()
             }
@@ -412,7 +454,18 @@ import UniformTypeIdentifiers
     }
 
     @ViewBuilder private var liveContents: some View {
-        if let review = model.review {
+        if model.usesHelper {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    configuration
+                    Button("Check policy read") { model.checkPolicyRead() }
+                        .disabled(model.busy || !model.isConfigured)
+                    Text("Explicit read-only check: reader authentication and current policy GET only. The saved writer client is not used. No policy body or credentials are displayed; this is not a write receipt or a check of past write outcomes.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Close private setup") { model.close() }
+                }
+            }
+        } else if let review = model.review {
             Text("Review SHA-256").font(.caption).foregroundStyle(.secondary)
             Text(verbatim: review.fingerprint)
                 .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
@@ -435,12 +488,7 @@ import UniformTypeIdentifiers
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     configuration
-                    if model.usesHelper {
-                        Text("Optional device lookup is unavailable until helper disclosure review is supported.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        LookupProvisionForm().disabled(model.busy)
-                    }
+                    LookupProvisionForm().disabled(model.busy)
                     HStack {
                         Text("Proposal JSON").font(.headline)
                         Spacer()
@@ -473,9 +521,13 @@ import UniformTypeIdentifiers
     }
 
     private var configuration: some View {
-        DisclosureGroup("Private setup — provision policy clients once", isExpanded: $model.setupExpanded) {
+        DisclosureGroup(model.usesHelper ? "Private setup — helper-owned, create once" : "Private setup — provision policy clients once", isExpanded: $model.setupExpanded) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Use a test tailnet and an existing source tag. Enter two different OAuth clients obtained from your admin console. Save once, then choose Use a real-tag pilot example. Do not share these fields with an agent. Nothing is written to Tailscale during setup.")
+                Text(model.usesHelper
+                     ? (model.isConfigured
+                        ? "Helper-owned setup is already saved and cannot be replaced here. Saved credentials are never read back into this form. Close and reopen to check saved setup, then explicitly Check policy read."
+                        : "Fresh entry only: enter all seven fields, including two different OAuth clients from your admin console. Old app records are not read, copied, changed or deleted. Saving does not contact Tailscale or authorize writes. The writer pair is stored but is not used in this read-only milestone. Do not share these fields with an agent.")
+                     : "Use a test tailnet and an existing source tag. Enter two different OAuth clients obtained from your admin console. Save once, then choose Use a real-tag pilot example. Do not share these fields with an agent. Nothing is written to Tailscale during setup.")
                     .font(.callout).foregroundStyle(.secondary)
                 LabeledContent("Tailnet ID") { TextField("Exact tailnet ID; not the default alias", text: $model.tailnet) }
                 LabeledContent("Proposal label") { TextField("Label to match in the proposal; no VM required", text: $model.vm) }
@@ -485,12 +537,12 @@ import UniformTypeIdentifiers
                 credentialField("Write client ID", placeholder: "Scoped writer OAuth client ID", field: .writeClientID, text: $model.writeClientID)
                 credentialField("Write client secret", placeholder: "Scoped writer OAuth client secret", field: .writeSecret, text: $model.writeSecret)
                 Button("Save setup privately on this Mac") { model.saveConfiguration() }
-                    .disabled(model.busy || !model.completeSetup)
+                    .disabled(model.busy || !model.completeSetup || (model.usesHelper && model.isConfigured))
                 Text("A failed save keeps your entries in this open form. A successful save or closing the live session clears them. Show reveals one entered value at a time; Hide returns to editing. Saved values are never read back into this form.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(.top, 8)
-            .disabled(model.busy)
+            .disabled(model.busy || (model.usesHelper && model.isConfigured))
             .privacySensitive()
             .onChange(of: [model.tailnet, model.vm, model.source, model.readClientID,
                            model.readSecret, model.writeClientID, model.writeSecret]) { _ in model.configurationChanged() }

@@ -22,6 +22,8 @@ struct PolicyUIReview {
 @MainActor protocol PolicyUIBackend: AnyObject {
     func configured() async throws -> Bool
     func configure(_ setup: HelperSetupPayload) async throws
+    /// Explicit reader-only probe. Never fetches a writer token or approves a write.
+    func checkPolicyRead() async throws -> String
     func exampleProposal() async throws -> Data
     func prepare(proposal: Data, handoff: Data?) async throws -> PolicyUIReview
     func approve(_ review: PolicyUIReview) async throws -> String
@@ -71,44 +73,39 @@ extension HelperXPCClient: PolicyUITransport {}
         }
     }
     func configured() async throws -> Bool {
-        guard case .status(let status) = try await call(.status) else { throw HelperXPCFailure.invalidMessage }
+        let output = try await call(.status)
+        if case .statusFailure(let failure) = output { throw failure }
+        guard case .status(let status) = output else { throw HelperXPCFailure.invalidMessage }
         switch status {
         case .configured: return true
         case .notConfigured: return false
-        case .legacyBlocked, .integrityUnverified, .storeUnavailable, .invalidConfiguration:
+        case .legacyBlocked, .integrityUnverified, .storeUnavailable, .invalidConfiguration, .partialConfiguration:
             throw PolicyUIStatusFailure(status: status)
         }
     }
     func configure(_ setup: HelperSetupPayload) async throws {
-        guard case .none = try await call(.configure, .configure(setup)) else { throw HelperXPCFailure.invalidMessage }
-    }
-    func exampleProposal() async throws -> Data {
-        guard case .example(let bytes) = try await call(.example) else { throw HelperXPCFailure.invalidMessage }
-        return bytes
-    }
-    func prepare(proposal: Data, handoff: Data?) async throws -> PolicyUIReview {
-        let output: HelperOperationOutput
-        if let handoff { output = try await call(.prepareHandoff, .handoff(handoff)) }
-        else { output = try await call(.prepareProposal, .proposal(proposal)) }
-        guard case .review(let review) = output else { throw HelperXPCFailure.invalidMessage }
-        return try PolicyUIReview(id: review.handle, bytes: review.reviewBytes, fingerprint: review.fingerprint)
-    }
-    func approve(_ review: PolicyUIReview) async throws -> String {
-        // Send only an opaque handle and the digest of the actual displayed text.
-        let approval = HelperPolicyApproval(handle: review.id, displayedFingerprint: PolicyUIReview.digest(review.text))
-        guard case .policyWrite(.policyApplied) = try await call(.approvePolicy, .approval(approval)) else {
-            throw HelperXPCFailure.invalidMessage
-        }
-        return "Policy write confirmed. No device was enrolled or tagged."
-    }
-    func reconcile() async throws -> String {
-        guard case .reconciliation(let observation) = try await call(.reconcile) else { throw HelperXPCFailure.invalidMessage }
-        switch observation {
-        case .matchesCandidate: return "Current policy matches the candidate."
-        case .matchesPrior: return "Current policy matches the prior policy."
-        case .matchesNeither: return "Current policy matches neither recorded hash."
+        try setup.validateFields() // Pure shared validation; preserve field-specific guidance.
+        // An empty legacy ack is not confirmation of a fresh helper-owned save.
+        switch try await call(.configure, .configure(setup)) {
+        case .setup(.saved): return
+        case .setup(.failed(let failure)): throw failure
+        default: throw HelperXPCFailure.invalidMessage
         }
     }
+    func checkPolicyRead() async throws -> String {
+        switch try await call(.checkPolicyRead) {
+        case .policyRead(.policyReadable):
+            return "Policy read confirmed: the reader client fetched the current policy. No policy body or credentials were returned to this form. Policy writes remain disabled. This is not a write receipt or a reconciliation of any past write."
+        case .policyRead(.failed(let failure)): throw failure
+        default: throw HelperXPCFailure.invalidMessage
+        }
+    }
+    // This local milestone deliberately exposes no proposal or write capability.
+    // Deny before encoding/sending, even when a caller bypasses the view model.
+    func exampleProposal() async throws -> Data { throw HelperXPCFailure.rejected }
+    func prepare(proposal: Data, handoff: Data?) async throws -> PolicyUIReview { throw HelperXPCFailure.rejected }
+    func approve(_ review: PolicyUIReview) async throws -> String { throw HelperXPCFailure.rejected }
+    func reconcile() async throws -> String { throw HelperXPCFailure.rejected }
     func discard() { transport.close() }
     func close() { transport.close() }
 }
@@ -117,10 +114,10 @@ struct PolicyUIStatusFailure: Error, LocalizedError {
     let status: HelperSetupStatus
     var errorDescription: String? {
         switch status {
-        case .legacyBlocked: return "Legacy setup requires a verified handoff. Replacement setup and policy writes remain blocked. No saved records were changed."
-        case .storeUnavailable: return "The helper could not read protected setup. Do not overwrite or delete saved records."
+        case .legacyBlocked: return "The helper did not admit fresh setup. No saved records were changed or migrated. Policy writes remain disabled."
+        case .storeUnavailable: return "Helper-owned protected setup is unreadable, not confirmed missing. No replacement is allowed. Do not overwrite or delete saved records."
         case .integrityUnverified: return "The helper could not verify local authority or journal integrity. Policy writes remain blocked."
-        case .invalidConfiguration: return "The saved helper configuration could not be validated. No policy request was sent."
+        case .invalidConfiguration, .partialConfiguration: return "The saved helper configuration is incomplete or could not be validated. It cannot be replaced or repaired here. No policy request was sent."
         case .configured, .notConfigured: return "The helper setup status was not accepted."
         }
     }
@@ -137,6 +134,7 @@ struct PolicyUIStatusFailure: Error, LocalizedError {
                                  readClientID: setup.readClientID, readSecret: setup.readSecret,
                                  writeClientID: setup.writeClientID, writeSecret: setup.writeSecret)
     }
+    func checkPolicyRead() async throws -> String { throw HelperXPCFailure.rejected }
     func exampleProposal() async throws -> Data { try controller.exampleProposal() }
     func prepare(proposal: Data, handoff: Data?) async throws -> PolicyUIReview {
         let review: LiveReview

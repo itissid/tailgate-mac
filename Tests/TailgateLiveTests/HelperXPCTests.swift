@@ -96,7 +96,8 @@ struct HelperXPCTests {
         for input in malformed {
             #expect(throws: HelperXPCFailure.invalidMessage) { try HelperXPCCodec.request(Data(input.utf8)) }
         }
-        #expect(HelperXPCOperation.allCases.count == 12)
+        #expect(Set(HelperXPCOperation.allCases) == [.status, .configure, .example, .prepareProposal, .prepareHandoff,
+            .approvePolicy, .discard, .reconcile, .configureLookup, .prepareLookup, .approveLookup, .close, .checkPolicyRead])
     }
 
     @Test func sizesAreBoundedBeforeDecodeAndErrorsCannotCarryPayloads() throws {

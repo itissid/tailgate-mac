@@ -66,6 +66,7 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
     private var monitor: Task<Void, Never>?
     private var started = false
     private let parent = getppid()
+    let readOnly: Bool
     private let backendFactory: @MainActor () throws -> any PolicyUIBackend
     private let emitReceipt: @MainActor (SubmissionReceipt) -> Void
     private let callerConnected: (() -> Bool)?
@@ -74,18 +75,22 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
     private let deadline: ContinuousClock.Instant
     private var epoch = UUID()
 
-    init(backendFactory: @escaping @MainActor () throws -> any PolicyUIBackend = { try PolicyUIBackendFactory.open() },
+    init(bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+         backendFactory: @escaping @MainActor () throws -> any PolicyUIBackend = { try PolicyUIBackendFactory.open() },
          emit: @escaping @MainActor (SubmissionReceipt) -> Void = { SubmissionRuntime.emit($0) },
          callerConnected: (() -> Bool)? = nil, instanceConflict: (() -> Bool)? = nil,
          now: @escaping () -> ContinuousClock.Instant = { .now }) {
+        readOnly = bundleIdentifier == PolicyUIBackendFactory.localIdentifier
         self.backendFactory = backendFactory; emitReceipt = emit
         self.callerConnected = callerConnected; self.instanceConflict = instanceConflict
         self.now = now; deadline = now().advanced(by: .seconds(300))
+        if readOnly { note = "Agent submissions are unavailable in this read-only build. Helper-owned setup only; no migration; policy writes disabled. No write was attempted." }
     }
 
     // Shared by the bounded stdio reader and offline model tests. No authority is
     // created until the operator explicitly requests review.
     func receive(_ bytes: Data, handoff: AgentHandoff) {
+        guard !readOnly else { finish(.rejected); return }
         guard lifecycle.phase == .receiving else { return }
         frame = bytes; purpose = handoff.purpose
         proposal = String(decoding: handoff.proposal, as: UTF8.self)
@@ -104,6 +109,7 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
 
     func start() {
         guard !started else { return }; started = true
+        guard !readOnly else { finish(.rejected); return }
         signal(SIGPIPE, SIG_IGN)
         // Direct invocations also refuse to share a UI session with another instance.
         guard !anotherInstance() else { finish(.rejected); return }
@@ -134,6 +140,7 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
         return Darwin.poll(&p, 1, 0) > 0 && p.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0
     }
     func prepare() {
+        guard !readOnly else { finish(.rejected); return }
         guard let frame, canContinue(), lifecycle.beginReview() else { return }
         let expected = epoch
         // Only the factory chooses local-helper vs Developer ID. Helper failure
@@ -159,6 +166,7 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
         }
     }
     func approve() {
+        guard !readOnly else { finish(.rejected); return }
         guard let controller, let plan = review, canContinue() else { return }
         guard let reviewDeadline, now() < reviewDeadline else { finish(.expired); return }
         guard lifecycle.beginExecution() else { return }
@@ -211,7 +219,9 @@ struct SubmissionWindow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Tailgate / Agent request").font(.title2.bold())
-            Text("A local program is waiting. It cannot approve this request or read your credentials.").foregroundStyle(.secondary)
+            Text(model.readOnly
+                 ? "Agent submissions are disabled. Open Private setup in the app for an explicit policy read. No write was attempted."
+                 : "A local program is waiting. It cannot approve this request or read your credentials.").foregroundStyle(.secondary)
             Divider()
             if let review = model.review {
                 Text("SHA-256  \(review.fingerprint)").font(.system(.caption, design: .monospaced)).textSelection(.enabled)
@@ -231,13 +241,17 @@ struct SubmissionWindow: View {
             HStack {
                 Button(model.lifecycle.phase == .executing ? "Close — outcome may be unknown" : "Decline") { model.interrupt() }
                 Spacer()
-                if model.review != nil {
+                if model.readOnly {
+                    Text("Policy writes disabled").font(.callout)
+                } else if model.review != nil {
                     Button("Approve this exact write with Touch ID…") { model.approve() }.disabled(model.busy)
                 } else {
                     Button("Review with my existing setup…") { model.prepare() }.disabled(model.busy)
                 }
             }
-            Text("No setup in agent mode. Five-minute session limit. Enrollment is not confirmed by this receipt.").font(.caption)
+            Text(model.readOnly
+                 ? "Read-only build: submissions are rejected, never reported as applied."
+                 : "No setup in agent mode. Five-minute session limit. Enrollment is not confirmed by this receipt.").font(.caption)
         }.padding(20).frame(minWidth: 720, minHeight: 540)
         .task { model.start() }
         .onDisappear { model.interrupt() }

@@ -22,7 +22,7 @@ public enum HelperXPCFailure: String, Error, LocalizedError, Codable, Sendable {
 /// record-read, credential-export, process execution or agent-facing operation.
 public enum HelperXPCOperation: String, Codable, CaseIterable, Sendable {
     case status, configure, example, prepareProposal, prepareHandoff, approvePolicy, discard, reconcile
-    case configureLookup, prepareLookup, approveLookup, close
+    case configureLookup, prepareLookup, approveLookup, close, checkPolicyRead
 }
 
 public struct HelperXPCRequest: Codable, Sendable, CustomStringConvertible, CustomReflectable {

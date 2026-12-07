@@ -44,6 +44,16 @@ class SetupFormWiringTests(unittest.TestCase):
                         'real async backend storage must share the tested state transition')
         self.assertNotIn('LiveController(', source, 'the model must not directly create credential authority')
 
+    def test_local_readonly_ui_is_separate_from_proposal_review(self):
+        source = LIVE_UI.read_text()
+        local = source.split('    @ViewBuilder private var liveContents:', 1)[1].split('} else if let review', 1)[0]
+        self.assertIn('if model.usesHelper', local)
+        self.assertIn('Button("Check policy read") { model.checkPolicyRead() }', local)
+        self.assertNotIn('model.prepare()', local)
+        self.assertNotIn('model.approve()', local)
+        self.assertNotIn('model.reconcile()', local)
+        self.assertIn('Helper-owned setup; no migration; policy writes disabled.', source)
+
     def test_view_close_and_inactive_hooks_clear_or_mask(self):
         source = LIVE_UI.read_text()
         self.assertTrue('.onDisappear { model.close() }' in source,
@@ -162,19 +172,43 @@ class SetupFormBehaviorTests(unittest.TestCase):
     def test_helper_actual_async_save_failure_retains_then_success_clears(self):
         self.scenario('helper-save-retains')
 
-    def test_helper_approval_is_exact_displayed_bytes_and_tap_only(self):
-        self.scenario('helper-review-approval')
+    def test_helper_save_reopen_has_no_network_until_explicit_reader_tap(self):
+        self.scenario('helper-save-reopen-explicit-read')
 
-    def test_helper_discard_closes_remote_session_and_removes_approval(self):
-        self.scenario('helper-discard-revokes')
+    def test_helper_read_diagnostics_preserve_closed_stage_and_http_details(self):
+        self.scenario('helper-read-diagnostics')
 
-    def test_helper_cancel_suspended_prepare_revokes_remote_review(self):
-        self.scenario('helper-cancel-suspended')
+    def test_actual_shared_shape_validation_retains_masked_input_before_transport(self):
+        self.scenario('helper-invalid-field-before-transport')
+
+    def test_helper_setup_errors_retain_masked_entries_without_success_claim(self):
+        self.scenario('helper-typed-setup-errors')
+
+    def test_legacy_empty_ack_cannot_claim_new_helper_owned_save(self):
+        self.scenario('helper-legacy-ack-not-confirmed')
+
+    def test_closed_store_failure_does_not_offer_missing_setup_replacement(self):
+        self.scenario('helper-typed-status-errors')
+
+    def test_close_suspended_read_never_restores_state_or_claims_read_success(self):
+        self.scenario('helper-close-suspended-read')
+
+    def test_developer_id_viewmodel_review_approval_and_reconciliation_unchanged(self):
+        self.scenario('helper-developer-path-unchanged')
+
+    def test_helper_local_model_and_facade_deny_all_proposal_write_actions(self):
+        self.scenario('helper-readonly-guards')
+
+    def test_unreadable_or_invalid_status_is_not_missing_and_cannot_save_or_read(self):
+        self.scenario('helper-unreadable-not-missing')
+
+    def test_confirmed_saved_setup_never_allows_replacement_or_secret_readback(self):
+        self.scenario('helper-saved-cannot-replace')
 
     def test_helper_close_suspended_save_cannot_restore_credentials_or_state(self):
         self.scenario('helper-close-suspended-save')
 
-    def test_helper_altered_review_reply_cannot_enable_approval(self):
+    def test_immutable_review_bytes_still_reject_wrong_digest_or_invalid_utf8(self):
         self.scenario('helper-reject-altered-review')
 
 

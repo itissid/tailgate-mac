@@ -74,6 +74,16 @@ private struct Configuration: Codable {
     var reader: OAuthCredential { .init(clientID: readID, secret: readSecret) }
     var writer: OAuthCredential { .init(clientID: writeID, secret: writeSecret) }
     func validate() throws {
+        try PolicySetupValidation.validate(tailnet: tailnet, vm: vm, source: source, nodeKey: nodeKey,
+            readID: readID, readSecret: readSecret, writeID: writeID, writeSecret: writeSecret)
+    }
+}
+
+/// One local shape contract shared by the controller and helper-only reader setup.
+/// Constructing/validating fields never opens storage or acquires an OAuth token.
+enum PolicySetupValidation {
+    static func validate(tailnet: String, vm: String, source: String, nodeKey: String? = nil,
+                         readID: String, readSecret: String, writeID: String, writeSecret: String) throws {
         guard Compiler.validVM(vm) else { throw LiveFailure.setupVM }
         guard Compiler.validSource(source) else { throw LiveFailure.setupSource }
         if let nodeKey {

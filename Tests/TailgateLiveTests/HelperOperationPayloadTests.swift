@@ -33,7 +33,7 @@ struct HelperOperationPayloadTests {
         let keys = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
         #expect(Set(keys.keys) == ["tailnet", "proposalLabel", "sourceTag", "readClientID", "readSecret", "writeClientID", "writeSecret"])
         #expect(try HelperOperationPayloadCodec.encodeOutput(.none, for: .configure) == Data())
-        #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeOutput(bytes, for: .configure) }
+        #expect(throws: HelperXPCFailure.invalidMessage) { try HelperOperationPayloadCodec.decodeOutput(bytes, for: .configure) }
     }
 
     @Test func setupRejectsEachInvalidFieldAndAmbiguousJSON() throws {
@@ -60,7 +60,7 @@ struct HelperOperationPayloadTests {
     }
 
     @Test func emptyOperationsHaveNoArgumentsOrCredentialReply() throws {
-        for op: HelperXPCOperation in [.status, .example, .discard, .reconcile, .close] {
+        for op: HelperXPCOperation in [.status, .checkPolicyRead, .example, .discard, .reconcile, .close] {
             #expect(try HelperOperationPayloadCodec.encodeInput(.none, for: op).isEmpty)
             guard case .none = try HelperOperationPayloadCodec.decodeInput(Data(), for: op) else { Issue.record("Unexpected input"); return }
             #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeInput(Data("{}".utf8), for: op) }
@@ -131,7 +131,7 @@ struct HelperOperationPayloadTests {
     }
 
     @Test func successfulRepliesUseOnlyClosedStatusVocabulary() throws {
-        for status: HelperSetupStatus in [.notConfigured, .configured, .legacyBlocked, .storeUnavailable, .integrityUnverified, .invalidConfiguration] {
+        for status: HelperSetupStatus in [.notConfigured, .configured, .legacyBlocked, .storeUnavailable, .integrityUnverified, .invalidConfiguration, .partialConfiguration] {
             let bytes = try HelperOperationPayloadCodec.encodeOutput(.status(status), for: .status)
             guard case .status(let decoded) = try HelperOperationPayloadCodec.decodeOutput(bytes, for: .status) else { Issue.record("Expected status"); return }
             #expect(decoded == status)
@@ -164,7 +164,7 @@ struct HelperOperationPayloadTests {
         #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeInput(Data(repeating: 123, count: 8193), for: .configure) }
         #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeInput(Data(repeating: 123, count: 193), for: .approvePolicy) }
         #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeInput(Data(repeating: 123, count: HelperXPCCodec.maximumRequestPayload + 1), for: .prepareProposal) }
-        #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeOutput(Data(repeating: 123, count: 129), for: .status) }
+        #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeOutput(Data(repeating: 123, count: 1025), for: .status) }
         #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeOutput(Data(repeating: 123, count: 24_001), for: .example) }
         #expect(throws: HelperXPCFailure.oversized) { try HelperOperationPayloadCodec.decodeOutput(Data(repeating: 123, count: 180_001), for: .prepareProposal) }
     }

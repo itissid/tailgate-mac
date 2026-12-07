@@ -4,7 +4,7 @@
 
 An agent can call Tailgate and wait: it submits a bounded `.tailgate` proposal on stdin and receives a status receipt. You don't run the command or locate a file. A manual file picker is also available. Submission alone does not contact Tailscale. When you choose **Review**, the trusted app compiles an allowed change, asks Tailscale to validate the full candidate, and displays the exact bytes it would send. Touch ID authorizes **that one request**, not a session in which the agent can make additional changes.
 
-**Release status:** buildable source with an offline demo and a guarded live policy review and write path. No pre-signed binary is distributed here. A regular `swift run` build cannot access the live credential store. Live operations require either the provisioned Developer ID installation or a separately installed and pinned [single-user local pilot](Docs/local-live-pilot.md). No local build is trusted merely because it was signed or was copied into Applications. **Live auth-key minting is disabled**, not silently substituted for browser enrollment.
+**Release status:** buildable source with an offline demo and a guarded live policy review and write path. No pre-signed binary is distributed here. A regular `swift run` build cannot access the live credential store. Live writes follow the provisioned Developer ID path. The separately installed and pinned [single-user local pilot](Docs/local-live-pilot.md) is a **read-only milestone**: fresh helper-owned setup and an explicit reader policy check, with no policy-write or device-lookup authority. No local build is trusted merely because it was signed or was copied into Applications. **Live auth-key minting is disabled**, not silently substituted for browser enrollment.
 
 **Engineering guide:** [Who authorizes a Tailgate write?](Docs/trust-atlas.html) is a standalone HTML guide with UML deployment, object and sequence diagrams, plus a credential custody register. Open the downloaded file in a browser; no server or external scripts are required.
 
@@ -61,7 +61,9 @@ See the [submission and receipt contract](Docs/submit-and-wait.md). A missing or
 
 The **agent's words aren't policy**. Tailgate displays them as unverified context and signs the context together with the compiled operation. Never put a transcript, password, token, real device inventory, or personal information in the file. Start with [`Examples/browser.tailgate`](Examples/browser.tailgate) or the [agent handoff format](Docs/agent-handoff.md). No agent socket, chat integration, clipboard watcher, automatic file opener, or shell executor is required.
 
-## What the live path will and won't do
+## What the write-capable live path will and won't do
+
+These policy-write behaviors are not enabled by a successful **Check policy read** in the read-only local pilot.
 
 | Situation | Result |
 |---|---|
@@ -72,7 +74,7 @@ The **agent's words aren't policy**. Tailgate displays them as unverified contex
 | Device enrollment and tags | No VM or node key is required. The rule matches every device carrying the destination tag; applying it does not assign tags, enroll a device, or prove connectivity. |
 | Proposal requests an auth key | **Refused before applying policy in live mode.** Tailscale's policy ETag does not guard key issuance, a bearer key isn't VM-bound, and this project has no provisioned private receiver or verified 300-second API lifetime. No key-creation endpoint is implemented. |
 
-**Trust model:** Tailscale authenticates an OAuth token; it does **not** verify the biometric signature. Locally the signed app verifies the signature against its pinned Secure Enclave public key. In the Developer ID build, macOS restricts Data Protection Keychain items to the signed app's private access group. The opt-in local pilot instead uses separate signer-restricted file-based Keychain items and a pinned local installation; this is not isolation from malicious software with control of the login account or the signing key. The installed code, signing process, host and administrator remain trusted. A stolen token or compromised signed release can bypass this local gate. Tag freshness is checked against inventory, not guaranteed by a distributed lock against other administrators.
+**Trust model:** Tailscale authenticates an OAuth token; it does **not** verify the biometric signature. Locally the signed app verifies the signature against its pinned Secure Enclave public key. In the Developer ID build, macOS restricts Data Protection Keychain items to the signed app's private access group. The opt-in local pilot instead uses helper-owned file-based Keychain items and separate exact-build pins for the UI and helper; this is not isolation from malicious software with control of the login account or the signing key. The installed code, signing process, host and administrator remain trusted. A stolen token or compromised signed release can bypass this local gate. Tag freshness is checked against inventory, not guaranteed by a distributed lock against other administrators.
 
 ## Provisioning and verification
 

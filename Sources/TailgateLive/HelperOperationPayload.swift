@@ -19,16 +19,14 @@ public struct HelperSetupPayload: Codable, Equatable, Sendable, CustomStringConv
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: ["input": "<redacted>"]) }
 
-    fileprivate func validate() throws {
-        guard Compiler.validVM(proposalLabel), Compiler.validSource(sourceTag),
-              Self.printable(readClientID, maximum: 256), Self.printable(writeClientID, maximum: 256),
-              Self.printable(readSecret, maximum: 1024), Self.printable(writeSecret, maximum: 1024),
-              readClientID != writeClientID, readSecret != writeSecret else { throw HelperXPCFailure.invalidMessage }
-        do { _ = try TailnetAPI(tailnet: tailnet) } // Pure constructor; no network request.
-        catch { throw HelperXPCFailure.invalidMessage }
+    /// Pure shared field validation for the signed setup form. Throws only fixed
+    /// LiveFailure validation cases; performs no store, network or key operation.
+    public func validateFields() throws {
+        try PolicySetupValidation.validate(tailnet: tailnet, vm: proposalLabel, source: sourceTag,
+            readID: readClientID, readSecret: readSecret, writeID: writeClientID, writeSecret: writeSecret)
     }
-    private static func printable(_ text: String, maximum: Int) -> Bool {
-        (1...maximum).contains(text.utf8.count) && text.utf8.allSatisfy { (33...126).contains($0) }
+    fileprivate func validate() throws {
+        do { try validateFields() } catch { throw HelperXPCFailure.invalidMessage }
     }
 }
 
@@ -49,7 +47,7 @@ public enum HelperOperationInput: Sendable, CustomStringConvertible, CustomDebug
 /// Local diagnosis only: no existence oracle for individual slots, raw store error,
 /// account names or underlying error details can be returned.
 public enum HelperSetupStatus: String, Codable, Sendable {
-    case notConfigured, configured, legacyBlocked, storeUnavailable, integrityUnverified, invalidConfiguration
+    case notConfigured, configured, legacyBlocked, storeUnavailable, integrityUnverified, invalidConfiguration, partialConfiguration
 }
 
 /// Successful writes do not establish device enrollment or packet reachability.
@@ -68,6 +66,9 @@ public enum HelperPolicyObservation: String, Codable, Sendable {
 public enum HelperOperationOutput: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     case none
     case status(HelperSetupStatus)
+    case statusFailure(HelperReaderFailure)
+    case setup(HelperReaderSetupOutcome)
+    case policyRead(HelperPolicyReadOutcome)
     case example(Data)
     case review(HelperPolicyReview)
     case policyWrite(HelperPolicyWriteOutcome)
@@ -90,6 +91,9 @@ public enum HelperOperationPayloadCodec {
     private struct Proposal: Codable { let proposal: Data }
     private struct Handoff: Codable { let handoff: Data }
     private struct Status: Codable { let status: HelperSetupStatus }
+    private struct SetupResult: Codable { let setup: HelperReaderSetupOutcome }
+    private struct ReadResult: Codable { let policyRead: HelperPolicyReadOutcome }
+    private struct StatusFailure: Codable { let failure: HelperReaderFailure }
     private struct WriteResult: Codable { let outcome: HelperPolicyWriteOutcome }
     private struct Observation: Codable { let observation: HelperPolicyObservation }
 
@@ -104,7 +108,7 @@ public enum HelperOperationPayloadCodec {
         try supported(operation)
         let bytes: Data
         switch (operation, input) {
-        case (.status, .none), (.example, .none), (.discard, .none), (.reconcile, .none), (.close, .none):
+        case (.status, .none), (.checkPolicyRead, .none), (.example, .none), (.discard, .none), (.reconcile, .none), (.close, .none):
             bytes = Data()
         case (.configure, .configure(let setup)):
             try setup.validate(); bytes = try encode(setup)
@@ -123,7 +127,7 @@ public enum HelperOperationPayloadCodec {
     public static func decodeInput(_ bytes: Data, for operation: HelperXPCOperation) throws -> HelperOperationInput {
         try supported(operation); try inputSize(bytes, operation)
         switch operation {
-        case .status, .example, .discard, .reconcile, .close:
+        case .status, .checkPolicyRead, .example, .discard, .reconcile, .close:
             guard bytes.isEmpty else { throw HelperXPCFailure.invalidMessage }; return .none
         case .configure:
             let setup: HelperSetupPayload = try decode(bytes)
@@ -148,6 +152,9 @@ public enum HelperOperationPayloadCodec {
         switch (operation, output) {
         case (.configure, .none), (.discard, .none), (.close, .none): bytes = Data()
         case (.status, .status(let value)): bytes = try encode(Status(status: value))
+        case (.status, .statusFailure(let value)): bytes = try encode(StatusFailure(failure: value))
+        case (.configure, .setup(let value)): bytes = try encode(SetupResult(setup: value))
+        case (.checkPolicyRead, .policyRead(let value)): bytes = try encode(ReadResult(policyRead: value))
         case (.example, .example(let proposal)):
             try validateProposal(proposal); bytes = try encode(Proposal(proposal: proposal))
         case (.prepareProposal, .review(let review)), (.prepareHandoff, .review(let review)):
@@ -165,9 +172,14 @@ public enum HelperOperationPayloadCodec {
         try outputSize(bytes, operation)
         let output: HelperOperationOutput
         switch operation {
-        case .configure, .discard, .close:
+        case .discard, .close:
             guard bytes.isEmpty else { throw HelperXPCFailure.invalidMessage }; output = .none
-        case .status: output = .status(try decode(bytes, as: Status.self).status)
+        case .configure:
+            output = bytes.isEmpty ? .none : .setup(try decode(bytes, as: SetupResult.self).setup)
+        case .checkPolicyRead: output = .policyRead(try decode(bytes, as: ReadResult.self).policyRead)
+        case .status:
+            if let value = try? decode(bytes, as: Status.self) { output = .status(value.status) }
+            else { output = .statusFailure(try decode(bytes, as: StatusFailure.self).failure) }
         case .example:
             let value: Proposal = try decode(bytes); try validateProposal(value.proposal); output = .example(value.proposal)
         case .prepareProposal, .prepareHandoff:
@@ -177,6 +189,15 @@ public enum HelperOperationPayloadCodec {
         case .configureLookup, .prepareLookup, .approveLookup: throw HelperXPCFailure.rejected
         }
         return output
+    }
+
+    /// Same canonical setup schema, but preserves the bounded local validation
+    /// reason for the authenticated reader-only runtime (never arbitrary errors).
+    static func decodeReaderSetup(_ bytes: Data) throws -> HelperSetupPayload {
+        try inputSize(bytes, .configure)
+        let setup: HelperSetupPayload = try decode(bytes)
+        try setup.validateFields()
+        return setup
     }
 
     private static func supported(_ operation: HelperXPCOperation) throws {
@@ -195,7 +216,8 @@ public enum HelperOperationPayloadCodec {
     private static func outputSize(_ bytes: Data, _ operation: HelperXPCOperation) throws {
         let limit: Int
         switch operation {
-        case .status, .approvePolicy, .reconcile: limit = 128
+        case .status, .configure, .checkPolicyRead: limit = 1024
+        case .approvePolicy, .reconcile: limit = 128
         case .example: limit = 24_000
         case .prepareProposal, .prepareHandoff: limit = 180_000
         default: limit = 0

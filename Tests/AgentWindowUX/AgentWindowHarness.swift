@@ -26,6 +26,7 @@ private enum PrivateFailure: Error, CustomStringConvertible {
         return configuredValue
     }
     func configure(_ setup: HelperSetupPayload) async throws { throw PrivateFailure.injected }
+    func checkPolicyRead() async throws -> String { throw PrivateFailure.injected }
     func exampleProposal() async throws -> Data { throw PrivateFailure.injected }
     func prepare(proposal: Data, handoff: Data?) async throws -> PolicyUIReview {
         prepares += 1; self.proposal = proposal; self.handoff = handoff
@@ -72,7 +73,7 @@ private enum PrivateFailure: Error, CustomStringConvertible {
         case "missing-helper":
             var helperCalls = 0, productionCalls = 0
             var receipts: [SubmissionReceipt] = []
-            let model = SubmissionModel(backendFactory: {
+            let model = SubmissionModel(bundleIdentifier: "dev.tailgate.mac", backendFactory: {
                 try PolicyUIBackendFactory.open(bundleIdentifier: "dev.tailgate.local-review", helper: {
                     helperCalls += 1; throw HelperXPCFailure.untrusted
                 }, production: { productionCalls += 1; throw PrivateFailure.injected })
@@ -82,7 +83,7 @@ private enum PrivateFailure: Error, CustomStringConvertible {
             try require(receipts.map(\.status) == [.rejected] && model.review == nil)
         case "exact-review":
             let fake = try FakePolicyBackend(); var receipts: [SubmissionReceipt] = []
-            let model = SubmissionModel(backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
+            let model = SubmissionModel(bundleIdentifier: "dev.tailgate.mac", backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
             try received(model); model.approve(); try require(fake.approvals == 0)
             model.prepare(); try await spin { model.review != nil }
             try require(fake.prepares == 1 && fake.handoff == frame && fake.proposal == Data("{}".utf8))
@@ -96,14 +97,14 @@ private enum PrivateFailure: Error, CustomStringConvertible {
             if scenario == "unconfigured" { fake.configuredValue = false }
             if scenario == "reader-error" { fake.configuredFailure = HelperXPCFailure.unavailable }
             if scenario == "prepare-denied" { fake.prepareFailure = HelperXPCFailure.rejected }
-            let model = SubmissionModel(backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
+            let model = SubmissionModel(bundleIdentifier: "dev.tailgate.mac", backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
             try received(model); model.prepare(); try await spin { !receipts.isEmpty }
             model.approve(); try require(receipts.map(\.status) == [.rejected] && fake.approvals == 0 && fake.closes == 1)
             try require(fake.prepares == (scenario == "prepare-denied" ? 1 : 0))
         case "approval-unknown":
             for failure in [HelperXPCFailure.unavailable, .cancelled, .rejected, .staleGeneration] {
                 let fake = try FakePolicyBackend(); fake.approvalFailure = failure; var receipts: [SubmissionReceipt] = []
-                let model = SubmissionModel(backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
+                let model = SubmissionModel(bundleIdentifier: "dev.tailgate.mac", backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
                 try received(model); model.prepare(); try await spin { model.review != nil }
                 model.approve(); try await spin { !receipts.isEmpty }; model.approve(); model.prepare()
                 try require(receipts.map(\.status) == [.unknown] && fake.approvals == 1 && fake.prepares == 1 && fake.closes == 1)
@@ -114,7 +115,7 @@ private enum PrivateFailure: Error, CustomStringConvertible {
         case "disconnect-before-approve", "expired-review", "expired-session", "other-instance":
             let fake = try FakePolicyBackend(); var receipts: [SubmissionReceipt] = []
             var connected = true, conflict = false, clock = ContinuousClock.now
-            let model = SubmissionModel(backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { connected }, instanceConflict: { conflict }, now: { clock })
+            let model = SubmissionModel(bundleIdentifier: "dev.tailgate.mac", backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { connected }, instanceConflict: { conflict }, now: { clock })
             try received(model); model.prepare(); try await spin { model.review != nil }
             if scenario == "disconnect-before-approve" { connected = false }
             if scenario == "other-instance" { conflict = true }
@@ -128,7 +129,7 @@ private enum PrivateFailure: Error, CustomStringConvertible {
             var resume: CheckedContinuation<Void, Never>?
             let suspended: () async -> Void = { await withCheckedContinuation { resume = $0 } }
             if scenario == "cancel-prepare" { fake.onPrepare = suspended } else { fake.onApprove = suspended }
-            let model = SubmissionModel(backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
+            let model = SubmissionModel(bundleIdentifier: "dev.tailgate.mac", backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
             try received(model); model.prepare()
             if scenario == "cancel-approval" { try await spin { model.review != nil }; model.approve() }
             try await spin { resume != nil }; model.interrupt(); resume?.resume()
@@ -144,7 +145,7 @@ private enum PrivateFailure: Error, CustomStringConvertible {
             try require(model.note.contains("not available") && model.review == nil && model.phase == .finished)
         case "cancel-before-task":
             let fake = try FakePolicyBackend(); var receipts: [SubmissionReceipt] = []
-            let model = SubmissionModel(backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
+            let model = SubmissionModel(bundleIdentifier: "dev.tailgate.mac", backendFactory: { fake }, emit: { receipts.append($0) }, callerConnected: { true }, instanceConflict: { false })
             try received(model); model.prepare(); model.interrupt()
             try await Task.sleep(nanoseconds: 5_000_000)
             try require(fake.configuredCount == 0 && fake.prepares == 0 && fake.approvals == 0)
@@ -160,16 +161,32 @@ private enum PrivateFailure: Error, CustomStringConvertible {
             try require(opens == 0 && values.isEmpty && lookup.phase == .waiting)
             lookup.fetch()
             try require(opens == 1 && values == [Data("{\"version\":1,\"status\":\"rejected\"}\n".utf8)])
-        case "helper-facade-approval":
+        case "local-submission-rejected":
+            for action in ["receive", "start", "prepare", "approve"] {
+                let fake = try FakePolicyBackend(); var opens = 0, receipts: [SubmissionReceipt] = []
+                let model = SubmissionModel(bundleIdentifier: "dev.tailgate.local-review",
+                    backendFactory: { opens += 1; return fake }, emit: { receipts.append($0) },
+                    callerConnected: { true }, instanceConflict: { false })
+                try require(model.readOnly && model.note.contains("policy writes disabled"))
+                if action == "receive" { try received(model) }
+                if action == "start" { model.start() }
+                if action == "prepare" { model.prepare() }
+                if action == "approve" { model.approve() }
+                try await Task.sleep(nanoseconds: 5_000_000)
+                try require(opens == 0 && fake.configuredCount == 0 && fake.prepares == 0 && fake.approvals == 0)
+                try require(receipts.map(\.status) == [.rejected] && model.review == nil)
+                model.start(); model.prepare(); model.approve()
+                try require(receipts.map(\.status) == [.rejected])
+            }
+        case "helper-facade-readonly":
             let fake = FakeTransport(); let backend = HelperPolicyUIBackend(transport: fake)
-            fake.response = try HelperOperationPayloadCodec.encodeOutput(.policyWrite(.policyApplied), for: .approvePolicy)
-            let text = "Synthetic exact bytes\n"; let id = UUID()
-            let review = try PolicyUIReview(id: id, bytes: Data(text.utf8), fingerprint: PolicyUIReview.digest(text))
-            _ = try await backend.approve(review)
-            let input = try HelperOperationPayloadCodec.decodeInput(fake.request!, for: .approvePolicy)
-            guard case .approval(let approval) = input else { throw TestFailure.invariant }
-            try require(approval.handle == id && approval.displayedFingerprint == PolicyUIReview.digest(text))
-            try require(fake.calls == [.approvePolicy])
+            let text = "Synthetic exact bytes\n"
+            let review = try PolicyUIReview(id: UUID(), bytes: Data(text.utf8), fingerprint: PolicyUIReview.digest(text))
+            do { _ = try await backend.approve(review); throw TestFailure.invariant }
+            catch HelperXPCFailure.rejected { }
+            do { _ = try await backend.prepare(proposal: Compiler.example, handoff: frame); throw TestFailure.invariant }
+            catch HelperXPCFailure.rejected { }
+            try require(fake.calls.isEmpty && fake.request == nil)
         default: throw TestFailure.invariant
         }
     }

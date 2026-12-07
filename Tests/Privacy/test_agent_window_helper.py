@@ -24,6 +24,15 @@ class AgentWindowWiringTests(unittest.TestCase):
         self.assertIn('try await controller.approve(plan)', source)
         self.assertIn('Text(verbatim: review.text)', source)
 
+    def test_local_submission_refuses_before_backend_or_input(self):
+        source = (UI / 'SubmissionWindow.swift').read_text()
+        start = source.split('    func start()', 1)[1].split('    private func anotherInstance', 1)[0]
+        self.assertLess(start.index('guard !readOnly'), start.index('receiveSubmission()'))
+        prepare = source.split('    func prepare()', 1)[1].split('    func approve()', 1)[0]
+        self.assertLess(prepare.index('guard !readOnly'), prepare.index('try backendFactory()'))
+        approve = source.split('    func approve()', 1)[1].split('    static func executionReceipt', 1)[0]
+        self.assertLess(approve.index('guard !readOnly'), approve.index('try await controller.approve(plan)'))
+
     def test_lookup_local_refusal_precedes_authority_construction(self):
         source = (UI / 'LookupWindow.swift').read_text()
         fetch = source.split('    func fetch()', 1)[1].split('    func approve()', 1)[0]
@@ -88,7 +97,7 @@ def _scenario(name):
 for _name in ['missing-helper', 'exact-review', 'unconfigured', 'prepare-denied',
               'reader-error', 'approval-unknown', 'disconnect-before-approve',
               'expired-review', 'expired-session', 'other-instance', 'cancel-prepare',
-              'cancel-approval', 'local-lookup-rejected', 'helper-facade-approval',
+              'cancel-approval', 'local-lookup-rejected', 'helper-facade-readonly', 'local-submission-rejected',
               'cancel-before-task', 'developer-route']:
     setattr(AgentWindowBehaviorTests, 'test_' + _name.replace('-', '_'), _scenario(_name))
 

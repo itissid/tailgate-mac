@@ -105,6 +105,10 @@ public struct TailnetAPI: Sendable {
     static let maxBody = 1_048_576
     static let maxResponse = 8_388_608
     public init(tailnet: String) throws { try self.init(tailnet: tailnet, transport: PinnedHTTPS()) }
+    /// Helper reader path only: same fixed API with per-request session fencing.
+    init(tailnet: String, validateReaderSession: @escaping @MainActor @Sendable () throws -> Void) throws {
+        try self.init(tailnet: tailnet, transport: HelperReaderTransport(underlying: PinnedHTTPS(), validate: validateReaderSession))
+    }
     init(tailnet: String, transport: any HTTPTransport) throws {
         let bytes = Array(tailnet.utf8)
         guard (3...253).contains(bytes.count), tailnet != "-", !tailnet.hasPrefix("."), !tailnet.hasSuffix("."),

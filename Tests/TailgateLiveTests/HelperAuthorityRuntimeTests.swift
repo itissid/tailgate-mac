@@ -5,8 +5,8 @@ import Testing
 @testable import TailgateLive
 
 // No real app, peer, manifest, Keychain or network. Exercise bootstrap admission
-// and the same fixed blocked handler returned by the production listener factory.
-private enum RuntimeFixture {
+// and the same snapshot admission used by the production listener factory.
+enum RuntimeFixture {
     // Public disposable test certificate; no private key is present or used.
     static let certificate = Data(base64Encoded: "MIIDIzCCAgugAwIBAgIUYwcYZOORS1M7DJm10HL6iqqVKhQwDQYJKoZIhvcNAQELBQAwJzElMCMGA1UEAwwcVGFpbGdhdGUgU3ludGhldGljIFBlZXIgVGVzdDAeFw0yNjEyMDcxODI1NTNaFw0yNjEyMDgxODI1NTNaMCcxJTAjBgNVBAMMHFRhaWxnYXRlIFN5bnRoZXRpYyBQZWVyIFRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC2FohgpkAVDH7r0Yp1zIiexRuaHYCufjQphZZFpR3nyuoVQOHfJQQzY1wVXkwf1hT6Ax7ebBMZwTy2HO4RUEEVj0AYy7bYG1bBlX7ZQ5W7vQnWitC7mFN4WuQSBvs1d7zXlp812KcZ+ZcA6iTSv41phAkWCKUvqU/hJi6vp4TlRLjFYwl1DZURn6jcW8i+J672J4ayxwVWst/WP1uBQIXs6dbLBblSAJnErmQ/lntulH9BtirMnunm+5uoGXlIW3YXbWhIbyZSM8e59kvdNm84N8p9wJjoslgBDfoDnzPtDPvJTqvcTzjcq8bxOwk1pGD8Y1geg8zhcSBhNtapIZO5AgMBAAGjRzBFMB0GA1UdDgQWBBQatWyYtW26hx9bP5+YE9o24c5MSTAMBgNVHRMBAf8EAjAAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3DQEBCwUAA4IBAQA+rDmpeBSB9I7iO14gaO0/XBMkY0ImKk34qeWAqVb61BesqzDLzgJ0fMzOdo+t1BZOnqbHlsTRndCPSl85GT8EPeEEHza0yLhtuv3lcsQX65bwEnO+EgZOAI6u8sag2mhbuU4cwLrOCqO2JIuK390n8AqFfZtU0bVlDJT4py6krWYF42kwcLVWfDEHWAEUlxi7MDvBhHCBsTd8ejXoPqlzJEN50+M+NnScLQIn0ZshjtWoiyujy8yNS4QMil5iiE5H/FU1j0veRcEe9N3ewQSaEsBKb43BVPw6vY4Gk8Jp+qFG3tOZkQ6N8hT4TDg3e2Sf+dCqaL/HXTzGqnuonPq3")!
     static func snapshot(_ generation: String = "00000000000000000001") throws -> HelperXPCSnapshot {
@@ -18,7 +18,7 @@ private enum RuntimeFixture {
         return try HelperXPCSnapshot(generation: generation, ui: ui, authority: helper)
     }
 }
-private final class RuntimeSource: @unchecked Sendable {
+final class RuntimeSource: @unchecked Sendable {
     private let lock = NSLock()
     private var value: HelperXPCSnapshot?
     init(_ value: HelperXPCSnapshot?) { self.value = value }
@@ -83,45 +83,13 @@ private final class RuntimeSource: @unchecked Sendable {
         }
     }
 
-    @Test func blockedProductionHandlerCannotReportNotConfiguredOrEnableSetup() async throws {
-        let snapshot = try RuntimeFixture.snapshot()
-        var resolutions = 0
-        let session = HelperXPCSession(snapshot: snapshot, source: { snapshot }, factory: {
-            resolutions += 1
-            return try HelperAuthorityRuntime.blockedHandler(source: { snapshot })
-        })
-        let status = HelperXPCRequest(generation: snapshot.generation, operation: .status)
-        let reply = try HelperXPCCodec.reply(await session.exchange(HelperXPCCodec.encode(status)), to: status)
-        #expect(reply.failure == nil)
-        guard case .status(let state) = try HelperOperationPayloadCodec.decodeOutput(reply.payload, for: .status) else {
-            Issue.record("Missing bounded setup status"); return
-        }
-        #expect(state == .legacyBlocked)
-        #expect(resolutions == 1)
-        let setup = HelperSetupPayload(tailnet: "fixture.invalid", proposalLabel: "fixture",
-            sourceTag: "tag:fixture", readClientID: "reader-fixture", readSecret: "reader-only",
-            writeClientID: "writer-fixture", writeSecret: "writer-only")
-        let configure = HelperXPCRequest(generation: snapshot.generation, operation: .configure,
-            payload: try HelperOperationPayloadCodec.encodeInput(.configure(setup), for: .configure))
-        let failure = try HelperXPCCodec.reply(await session.exchange(HelperXPCCodec.encode(configure)), to: configure)
-        #expect(failure.failure == .rejected)
-        #expect(failure.payload.isEmpty)
-        #expect(resolutions == 1)
-        for op in [HelperXPCOperation.example, .reconcile] {
-            let request = HelperXPCRequest(generation: snapshot.generation, operation: op)
-            let result = try HelperXPCCodec.reply(await session.exchange(HelperXPCCodec.encode(request)), to: request)
-            #expect(result.failure == .rejected)
-            #expect(result.payload.isEmpty)
-        }
-    }
-
     @Test func staleOrMalformedRequestNeverResolvesBackend() async throws {
         let snapshot = try RuntimeFixture.snapshot()
         let source = RuntimeSource(snapshot)
         var resolutions = 0
         let session = HelperXPCSession(snapshot: snapshot, source: { try source.read() }, factory: {
             resolutions += 1
-            return try HelperAuthorityRuntime.blockedHandler(source: { try source.read() })
+            throw Failure.privateDetail
         })
         source.set(nil)
         let request = HelperXPCRequest(generation: snapshot.generation, operation: .status)
@@ -133,26 +101,10 @@ private final class RuntimeSource: @unchecked Sendable {
         #expect(resolutions == 0)
         let malformed = HelperXPCSession(snapshot: snapshot, source: { snapshot }, factory: {
             resolutions += 1
-            return try HelperAuthorityRuntime.blockedHandler(source: { snapshot })
+            throw Failure.privateDetail
         })
         #expect(await malformed.exchange(Data("not-a-request".utf8)).isEmpty)
         #expect(resolutions == 0)
-    }
-
-    @Test func blockedHandlerRevalidatesIdentityAndCannotReviveAfterClose() async throws {
-        let snapshot = try RuntimeFixture.snapshot()
-        let source = RuntimeSource(snapshot)
-        let handler = try HelperAuthorityRuntime.blockedHandler(source: { try source.read() })
-        let context = HelperXPCContext(sessionID: UUID(), generation: snapshot.generation, validate: {})
-        let request = HelperXPCRequest(generation: snapshot.generation, operation: .status)
-        source.set(try RuntimeFixture.snapshot("00000000000000000002"))
-        await #expect(throws: HelperXPCFailure.staleGeneration) { try await handler.handle(request, context: context) }
-        source.set(snapshot)
-        await #expect(throws: HelperXPCFailure.staleGeneration) { try await handler.handle(request, context: context) }
-        let fresh = try HelperAuthorityRuntime.blockedHandler(source: { snapshot })
-        let close = HelperXPCRequest(generation: snapshot.generation, operation: .close)
-        #expect(try await fresh.handle(close, context: context).isEmpty)
-        await #expect(throws: HelperXPCFailure.staleGeneration) { try await fresh.handle(request, context: context) }
     }
 
     @Test func invalidHelperIdentityRejectsStoreConstructionBeforeKeychainOpen() {
