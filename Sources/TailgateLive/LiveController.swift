@@ -187,16 +187,31 @@ private struct Receipt: Codable {
         return p
     }
     public func prepare(proposal: Data) async throws -> LiveReview {
-        try await prepare(proposal: proposal, purpose: nil)
+        try await prepare(proposal: proposal, sessionValidity: {})
     }
     public func prepare(handoff: Data) async throws -> LiveReview {
+        try await prepare(handoff: handoff, sessionValidity: {})
+    }
+    func prepare(proposal: Data, sessionValidity: @escaping @MainActor () throws -> Void) async throws -> LiveReview {
+        try await prepare(proposal: proposal, purpose: nil, sessionValidity: sessionValidity)
+    }
+    func prepare(handoff: Data, sessionValidity: @escaping @MainActor () throws -> Void) async throws -> LiveReview {
+        try checkSession(sessionValidity)
         discard()
         let envelope: AgentHandoff
         do { envelope = try AgentHandoff.decode(handoff) } catch { throw LiveFailure.invalid }
-        return try await prepare(proposal: envelope.proposal, purpose: envelope.purpose)
+        return try await prepare(proposal: envelope.proposal, purpose: envelope.purpose, sessionValidity: sessionValidity)
     }
-    private func prepare(proposal: Data, purpose: String?) async throws -> LiveReview {
-        try start(); defer { busy = false }; discard(); try clearJournal()
+    // The peer/installer check is synchronous on MainActor, including the final
+    // transport callback. Never propagate arbitrary errors from integration code.
+    private func checkSession(_ sessionValidity: @MainActor () throws -> Void) throws {
+        guard !Task.isCancelled else { throw LiveFailure.obsolete }
+        do { try sessionValidity() } catch { throw LiveFailure.obsolete }
+    }
+    private func prepare(proposal: Data, purpose: String?, sessionValidity: @escaping @MainActor () throws -> Void) async throws -> LiveReview {
+        try start(); defer { busy = false }
+        try checkSession(sessionValidity)
+        discard(); try clearJournal()
         guard proposal.count <= 16_384 else { throw LiveFailure.invalid }
         let epoch = generation, (c, api, stamp) = try context()
         guard let mode = try? Compiler.preflightLive(proposal: proposal, vm: c.vm, source: c.source) else { throw LiveFailure.invalid }
@@ -204,16 +219,24 @@ private struct Receipt: Codable {
         let base: PolicySnapshot, devices: [TailnetDevice]
         do { base = try await api.getPolicy(using: c.reader) }
         catch {
+            try checkSession(sessionValidity)
             guard let failure = error as? LiveReadFailure, failure.resource == .policy else { throw LiveReadFailure.unconfirmed(.policy) }
             throw failure
         }
+        try checkSession(sessionValidity)
+        guard epoch == generation else { throw LiveFailure.obsolete }
         do { devices = try await api.devices(using: c.reader) }
         catch {
+            try checkSession(sessionValidity)
             guard let failure = error as? LiveReadFailure, failure.resource == .inventory else { throw LiveReadFailure.unconfirmed(.inventory) }
             throw failure
         }
+        try checkSession(sessionValidity)
+        guard epoch == generation else { throw LiveFailure.obsolete }
         let p = try compile(proposal, base.bytes, devices, c)
-        do { try await api.validate(p.candidate, using: c.reader) } catch { throw LiveFailure.validation }
+        do { try await api.validate(p.candidate, using: c.reader) }
+        catch { try checkSession(sessionValidity); throw LiveFailure.validation }
+        try checkSession(sessionValidity)
         guard epoch == generation else { throw LiveFailure.obsolete }
         let id = UUID(), baseHash = hash(base.bytes), bodyHash = hash(p.candidate)
         let diff: String
@@ -243,22 +266,37 @@ private struct Receipt: Codable {
         return review
     }
     public func execute(_ review: LiveReview) async throws -> String {
+        try await execute(review, sessionValidity: {})
+    }
+    // Internal helper seam: controller retains the plan and the final write guard.
+    func execute(_ review: LiveReview, sessionValidity: @escaping @MainActor () throws -> Void) async throws -> String {
         try start(); defer { busy = false }
+        try checkSession(sessionValidity)
         guard let p = pending, p.review.id == review.id, p.review.fingerprint == review.fingerprint else { throw LiveFailure.obsolete }
         pending = nil; let epoch = generation
-        @MainActor func current() throws { guard !Task.isCancelled, self.generation == epoch, self.clock() < p.deadline else { throw LiveFailure.obsolete } }
+        @MainActor func current() throws {
+            try self.checkSession(sessionValidity)
+            guard self.generation == epoch, self.clock() < p.deadline else { throw LiveFailure.obsolete }
+        }
         try current(); try clearJournal(); let (c, api, stamp) = try context()
         guard stamp == p.cfgStamp else { throw LiveFailure.obsolete }
         let message = Data(p.review.text.utf8)
+        try current()
         do {
             let sig = try await trust.sign(message: message, reason: "Approve one Tailscale policy write [\(p.review.fingerprint.prefix(16))]")
+            try current()
             try trust.verify(message: message, signature: sig)
-        } catch { throw LiveFailure.signature }
+        } catch { try current(); throw LiveFailure.signature }
         try current(); let base: PolicySnapshot, devices: [TailnetDevice]
-        do { base = try await api.getPolicy(using: c.reader); devices = try await api.devices(using: c.reader) } catch { throw LiveFailure.read }
+        do {
+            base = try await api.getPolicy(using: c.reader)
+            try current()
+            devices = try await api.devices(using: c.reader)
+        } catch { try current(); throw LiveFailure.read }
         try current(); guard base.etag == p.etag, hash(base.bytes) == p.baseHash,
             let fresh = try? compile(p.proposal, base.bytes, devices, c), fresh.candidate == p.candidate else { throw LiveFailure.stale }
         var receipt = Receipt(version: 2, id: review.id, fingerprint: review.fingerprint, tailnet: c.tailnet, vm: c.vm, nodeKey: nil, tag: p.tag, baseETag: p.etag, baseHash: p.baseHash, candidateHash: hash(p.candidate))
+        try current()
         do {
             try trust.reserveIntent(id: review.id, digest: Data(SHA256.hash(data: message)))
             try save(receipt)
@@ -294,7 +332,12 @@ private struct Receipt: Codable {
     }
     /// Observes; never clears locks, attributes a remote change to us, or retries writes.
     public func reconcile() async throws -> String {
-        try start(); defer { busy = false }; let (c, api, _) = try context(), r = try loadReceipt(c)
+        try await reconcile(sessionValidity: {})
+    }
+    func reconcile(sessionValidity: @escaping @MainActor () throws -> Void) async throws -> String {
+        try start(); defer { busy = false }
+        try checkSession(sessionValidity)
+        let (c, api, _) = try context(), r = try loadReceipt(c)
         func matchedLock() throws -> Bool {
             do {
                 let id = try trust.unresolvedID(), digest = try trust.unresolvedDigest()
@@ -305,7 +348,9 @@ private struct Receipt: Codable {
         }
         let unresolved = try matchedLock()
         let current: PolicySnapshot
-        do { current = try await api.getPolicy(using: c.reader) } catch { throw LiveFailure.read }
+        do { current = try await api.getPolicy(using: c.reader) }
+        catch { try checkSession(sessionValidity); throw LiveFailure.read }
+        try checkSession(sessionValidity)
         guard try matchedLock() == unresolved, try loadReceipt(c).id == r.id else { throw LiveFailure.noReceipt }
         let observed = hash(current.bytes)
         let status = observed == r.candidateHash ? "Current policy matches the candidate." : observed == r.baseHash ? "Current policy matches the prior policy." : "Current policy matches neither recorded hash."

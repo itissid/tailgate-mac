@@ -239,23 +239,44 @@ extension PilotItems: PilotAuthorityStorage {}
     }
 
     /// Only under the create-only active lock. Anchor first: every crash gap blocks.
-    private func advance(_ head: Head, after revision: UInt64) throws {
+    private func advance(_ head: Head, after revision: UInt64,
+                         beforeMutation: @MainActor () throws -> Void = {}) throws {
         guard head.revision == revision + 1 else { throw MacTrustError.unresolvedIntent }
         let bytes = try encode(head)
+        try beforeMutation()
         try items.add(anchorSlot(head.revision), hash(bytes))
+        try beforeMutation()
         try items.replace(Self.headSlot, bytes)
     }
-    private func acquire(_ lease: Lease) throws {
-        do { try items.add(Self.activeSlot, encode(lease)) }
+    private func acquire(_ lease: Lease, beforeMutation: @MainActor () throws -> Void = {}) throws {
+        let bytes = try encode(lease)
+        // Keep guard errors outside store-error mapping. A guard may throw any
+        // error; it must never be interpreted as permission to retry a mutation.
+        try beforeMutation()
+        do { try items.add(Self.activeSlot, bytes) }
         catch MacTrustError.replay { throw MacTrustError.unresolvedIntent }
     }
 
     public func store(slot: String, value: Data) throws {
+        try store(slot: slot, value: value, validateProvisioning: {})
+    }
+
+    /// Internal synchronous, per-call helper seam; never a setup override or a
+    /// migration grant. The dispatcher must independently admit the installation
+    /// and bind this check to its current authenticated peer/session/generation.
+    /// Revocation leaves existing markers/leases intact; no repair or rollback.
+    func store(slot: String, value: Data,
+               validateProvisioning: @MainActor () throws -> Void) throws {
         guard configurationSlot(slot) || slot == "receipt", (1...65_536).contains(value.count) else { throw MacTrustError.invalidInput }
         if slot == "receipt" {
             _ = try state() // A receipt cannot onboard or repair the authority.
+            try validateProvisioning()
             do { try items.replace(slot, value) }
-            catch MacTrustError.missing { try items.add(slot, value) }
+            catch MacTrustError.missing {
+                try validateProvisioning()
+                try items.add(slot, value)
+            }
+            try validateProvisioning()
             return
         }
         if try optional(Self.enrolledSlot) == nil {
@@ -263,33 +284,49 @@ extension PilotItems: PilotAuthorityStorage {}
             let setup = Setup(version: 1, nonce: UUID(), slot: slot, digest: hash(value))
             let setupBytes = try encode(setup)
             // This marker survives failures before either key or pin is stored.
+            try validateProvisioning()
             do { try items.add(Self.setupSlot, setupBytes) }
             catch MacTrustError.replay { throw MacTrustError.alreadyProvisioned }
+            try validateProvisioning()
             let key = try keys.enroll()
+            // Enrollment may return after external session/installer state has
+            // changed. Check before inspecting or persisting any returned key.
+            try validateProvisioning()
             guard (1...32_768).contains(key.wrapped.count), key.publicKey.count == 65,
                   (try? P256.Signing.PublicKey(x963Representation: key.publicKey)) != nil else { throw MacTrustError.keyChanged }
+            try validateProvisioning()
             try items.add(Self.keySlot, key.wrapped)
+            try validateProvisioning()
             try items.add(Self.pinSlot, key.publicKey)
+            try validateProvisioning()
             try items.add(slot, value)
             let head = Head(revision: 0, tip: Tip(count: 0, id: nil, hash: hash(setupBytes)), configurations: [slot: hash(value)])
             let headBytes = try encode(head)
+            try validateProvisioning()
             try items.add(anchorSlot(0), hash(headBytes))
+            try validateProvisioning()
             try items.add(Self.headSlot, headBytes)
-            try items.add(Self.enrolledSlot, encode(Enrollment(setupHash: hash(setupBytes), wrappedHash: hash(key.wrapped),
-                                                              pinHash: hash(key.publicKey), initialHeadHash: hash(headBytes))))
+            let enrolledBytes = try encode(Enrollment(setupHash: hash(setupBytes), wrappedHash: hash(key.wrapped),
+                                                     pinHash: hash(key.publicKey), initialHeadHash: hash(headBytes)))
+            try validateProvisioning()
+            try items.add(Self.enrolledSlot, enrolledBytes)
+            try validateProvisioning()
             return
         }
         let before = try state()
         guard before.head.configurations[slot] == nil else { throw MacTrustError.alreadyProvisioned }
         guard before.active == nil, before.head.pending == nil else { throw MacTrustError.unresolvedIntent }
         let lease = Lease(kind: "setup", id: UUID(), digest: hash(value), headHash: hash(before.headBytes))
-        try acquire(lease)
+        try acquire(lease, beforeMutation: validateProvisioning)
         let locked = try state()
         guard locked.headBytes == before.headBytes, locked.active == lease else { throw MacTrustError.unresolvedIntent }
+        try validateProvisioning()
         try items.add(slot, value)
         var head = before.head; head.revision += 1; head.configurations[slot] = hash(value)
-        try advance(head, after: before.head.revision)
+        try advance(head, after: before.head.revision, beforeMutation: validateProvisioning)
+        try validateProvisioning()
         try items.delete(Self.activeSlot)
+        try validateProvisioning()
     }
 
     private func credential(_ slot: String, in state: State) throws -> Data {
