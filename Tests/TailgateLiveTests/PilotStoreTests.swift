@@ -70,6 +70,8 @@ struct PilotStoreTests {
                 #expect(throws: expected) { try diagnostic.check(status) }
                 let code = allowed.contains(status) ? String(status) : "other"
                 #expect(diagnostic.suffix == stage.rawValue + ":" + code)
+                let denied = [errSecAuthFailed, errSecInteractionNotAllowed, errSecInteractionRequired, errSecUserCanceled].contains(status)
+                #expect(diagnostic.itemAddWasDenied == (stage == .itemAdd && denied))
                 #expect(diagnostic.suffix.utf8.allSatisfy {
                     (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 58
                 })
@@ -232,6 +234,33 @@ struct PilotStoreTests {
                      "configuration", "lookup-reader", "self-check-" + id + "/suffix", "self-check-" + id + "\n"] {
             #expect(throws: MacTrustError.invalidInput) { try PilotStoreRules.validateScratch(slot: slot) }
         }
+    }
+
+    @Test func singleChildParentAllowanceNeverIgnoresDirectoryIdentityOrOwnership() {
+        var before = stat()
+        before.st_dev = 1; before.st_ino = 2; before.st_uid = 501; before.st_gid = 20
+        before.st_mode = S_IFDIR | 0o700; before.st_nlink = 3
+        #expect(PilotStoreRules.sameProtectedParent(before, before, allowSingleChild: false))
+        #expect(PilotStoreRules.sameProtectedParent(before, before, allowSingleChild: true))
+        var child = before; child.st_nlink = 4
+        #expect(PilotStoreRules.sameProtectedParent(before, child, allowSingleChild: true))
+        #expect(!PilotStoreRules.sameProtectedParent(before, child, allowSingleChild: false))
+        for links: nlink_t in [0, 1, 2, 5, 10] {
+            var bad = before; bad.st_nlink = links
+            #expect(!PilotStoreRules.sameProtectedParent(before, bad, allowSingleChild: true))
+        }
+        var changed: [stat] = []
+        var bad = child; bad.st_dev = 2; changed.append(bad)
+        bad = child; bad.st_ino = 3; changed.append(bad)
+        bad = child; bad.st_uid = 502; changed.append(bad)
+        bad = child; bad.st_gid = 21; changed.append(bad)
+        bad = child; bad.st_mode = S_IFDIR | 0o755; changed.append(bad)
+        bad = child; bad.st_mode = S_IFDIR | 0o777; changed.append(bad)
+        bad = child; bad.st_mode = S_IFLNK | 0o700; changed.append(bad)
+        bad = child; bad.st_mode = S_IFREG | 0o700; changed.append(bad)
+        for after in changed { #expect(!PilotStoreRules.sameProtectedParent(before, after, allowSingleChild: true)) }
+        var file = before; file.st_mode = S_IFREG | 0o600
+        #expect(!PilotStoreRules.sameProtectedParent(file, file, allowSingleChild: true))
     }
 
     @Test func loginDBMayBeReadableButNeverExternallyWritableOrLinked() {

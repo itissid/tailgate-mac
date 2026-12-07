@@ -10,6 +10,8 @@ import Testing
     var adds: [String] = []
     var deny = false
     var interruptAdd = false
+    var addFailure: (PilotStoreDiagnostic.Stage, OSStatus)?
+    var postAddFailure: (PilotStoreDiagnostic.Stage, OSStatus)?
     var raceDuplicate = false
     var missingStage: PilotStoreDiagnostic.Stage = .itemFind
     var afterRead: (() -> Void)?
@@ -31,10 +33,18 @@ import Testing
     }
     func add(_ slot: String, _ value: Data) throws {
         adds.append(slot)
+        if let (stage, status) = addFailure {
+            savedSetupStoreDiagnostic.begin(stage)
+            try savedSetupStoreDiagnostic.check(status)
+        }
         if raceDuplicate { values[slot] = Data("concurrent-created-record".utf8) }
         guard values[slot] == nil else { throw MacTrustError.replay }
         values[slot] = value
         afterAdd?()
+        if let (stage, status) = postAddFailure {
+            savedSetupStoreDiagnostic.begin(stage)
+            try savedSetupStoreDiagnostic.check(status)
+        }
         if interruptAdd { throw MacTrustError.unavailable }
     }
 }
@@ -136,6 +146,33 @@ private actor ReaderWire: HTTPTransport {
             }
             #expect(await wire.requests.isEmpty)
         }
+    }
+
+    @Test func confirmedItemAddDenialIsNotReportedAsPossiblySaved() throws {
+        for status in [errSecAuthFailed, errSecInteractionNotAllowed, errSecInteractionRequired, errSecUserCanceled] {
+            let items = ReaderItems(); items.addFailure = (.itemAdd, status)
+            let outcome = try HelperReaderSetup(items: items).save(fields, validate: {})
+            guard case .failed(let failure) = outcome else { Issue.record("Expected confirmed add denial"); return }
+            #expect(failure.step == .storeCreate && failure.reason == .accessDenied)
+            #expect(failure.storeDiagnostic?.text == "item-add:\(status)")
+            #expect(!failure.localizedDescription.contains("may already exist"))
+            #expect(!failure.localizedDescription.contains("save was not confirmed"))
+            #expect(items.values.isEmpty && items.reads == [HelperReaderSetup.slot] && items.adds == [HelperReaderSetup.slot])
+        }
+    }
+
+    @Test func postAddVerificationDenialAndUnclassifiedAddFailureRemainUnconfirmed() throws {
+        for stage in [PilotStoreDiagnostic.Stage.itemFind, .persistedACL, .filesystemAfter] {
+            let items = ReaderItems(); items.postAddFailure = (stage, errSecAuthFailed)
+            guard case .failed(let failure) = try HelperReaderSetup(items: items).save(fields, validate: {}) else { Issue.record("Expected post-add uncertainty"); return }
+            #expect(failure.step == .storeCreate && failure.reason == .saveUnconfirmed)
+            #expect(failure.storeDiagnostic?.text == stage.rawValue + ":\(errSecAuthFailed)")
+            #expect(items.values.count == 1 && items.reads.count == 1 && items.adds.count == 1)
+        }
+        let items = ReaderItems(); items.addFailure = (.itemAdd, errSecNotAvailable)
+        guard case .failed(let failure) = try HelperReaderSetup(items: items).save(fields, validate: {}) else { Issue.record("Expected unknown add result"); return }
+        #expect(failure.reason == .saveUnconfirmed)
+        #expect(items.reads.count == 1 && items.adds.count == 1)
     }
 
     @Test func interruptedAddNeverRepairsOrDeletesAndNextStatusClassifiesRecord() async throws {

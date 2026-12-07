@@ -55,7 +55,7 @@ import Security
         diagnostic.begin(.input)
         try PilotStoreRules.validate(slot: slot, value: value)
         try validateScope(slot)
-        try withKeychain { keychain in
+        try withKeychain(afterItemAdd: true) { keychain in
             diagnostic.begin(.aclBuild)
             let access = try restrictedAccess()
             var query = PilotStoreRules.query(slot: slot, keychain: keychain, scope: scope)
@@ -235,7 +235,7 @@ import Security
         return .unavailable
     }
 
-    private func withKeychain<T>(_ body: (SecKeychain) throws -> T) throws -> T {
+    private func withKeychain<T>(afterItemAdd: Bool = false, _ body: (SecKeychain) throws -> T) throws -> T {
         diagnostic.begin(.identity)
         try validateInstalledIdentity()
         // The legacy APIs below do not all accept a per-call UI flag. Suppress
@@ -257,7 +257,7 @@ import Security
         try lease.revalidate()
         let result = try body(keychain)
         diagnostic.begin(.filesystemAfter)
-        try lease.revalidate(allowDatabaseReplacement: true)
+        try lease.revalidate(allowDatabaseReplacement: true, afterItemAdd: afterItemAdd)
         try validateInstalledIdentity()
         return result
     }
@@ -356,6 +356,7 @@ struct PilotStoreDiagnostic {
             .contains(where: { $0 == status })
     }
     var applicationDidNotMatch: Bool { aclFailure == .applicationMismatch }
+    var itemAddWasDenied: Bool { stage == .itemAdd && accessWasDenied }
 
     var suffix: String {
         let code: String
@@ -380,7 +381,9 @@ enum PilotStoreRules {
         var service: String {
             switch self {
             case .readiness: return PilotStoreRules.service
-            case .helper: return "dev.tailgate.local-review.authority.v1"
+            // Fresh namespace for the corrected helper identity/session build.
+            // Never probe or fall back to earlier helper or legacy UI services.
+            case .helper: return "dev.tailgate.local-review.authority.session.v2"
             }
         }
     }
@@ -492,6 +495,19 @@ enum PilotStoreRules {
         }
     }
 
+    /// A child entry does not change a directory's identity or authorization.
+    /// Permit only the observed +1 link-count delta when the caller has selected
+    /// the immediate Keychains parent at the successful-add boundary. ACL equality
+    /// and a freshly opened no-follow safe chain are checked by PilotLoginFile.
+    static func sameProtectedParent(_ before: stat, _ after: stat, allowSingleChild: Bool) -> Bool {
+        guard before.st_mode & S_IFMT == S_IFDIR, after.st_mode & S_IFMT == S_IFDIR,
+              before.st_dev == after.st_dev, before.st_ino == after.st_ino,
+              before.st_uid == after.st_uid, before.st_gid == after.st_gid,
+              before.st_mode == after.st_mode else { return false }
+        return before.st_nlink == after.st_nlink ||
+            (allowSingleChild && after.st_nlink > before.st_nlink && after.st_nlink - before.st_nlink == 1)
+    }
+
     static func safeMetadata(_ info: stat, directory: Bool, uid: uid_t) -> Bool {
         info.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG) &&
         (info.st_uid == uid || (directory && info.st_uid == 0)) &&
@@ -502,8 +518,8 @@ enum PilotStoreRules {
 /// Hold descriptors and verify every component, not just the final pathname.
 /// Same-UID malicious software and a Keychain owner can still replace/roll back
 /// the database; a legacy Keychain is not an anti-rollback or UID boundary.
-private final class PilotLoginFile {
-    private var files: [(path: String, fd: Int32, info: stat)] = []
+final class PilotLoginFile {
+    private var files: [(path: String, fd: Int32, info: stat, acl: Data)] = []
 
     init(path: String) throws {
         do {
@@ -520,8 +536,12 @@ private final class PilotLoginFile {
                     Darwin.close(fd)
                     throw MacTrustError.unavailable
                 }
-                files.append((current, fd, info))
-                try checkACL(fd)
+                // Retain the validated filesystem ACL so the post-add child
+                // allowance cannot hide a concurrent ACL change on its parent.
+                let acl: Data
+                do { acl = try checkACL(fd) }
+                catch { Darwin.close(fd); throw error }
+                files.append((current, fd, info, acl))
             }
             // Library and Keychains must belong to this account, not another user
             // or a root-owned substitute. Ancestors may legitimately be root-owned.
@@ -538,43 +558,53 @@ private final class PilotLoginFile {
         files.removeAll()
     }
 
-    func revalidate(allowDatabaseReplacement: Bool = false) throws {
+    func revalidate(allowDatabaseReplacement: Bool = false, afterItemAdd: Bool = false) throws {
         if allowDatabaseReplacement {
             // Security atomically replaces the DB on ordinary item writes. Reopen
             // the complete no-follow chain and recheck file ownership, mode, link
-            // count and filesystem ACL; every protected parent must be unchanged.
+            // count and filesystem ACL. Only a successful item add can create one
+            // child in the immediate Keychains parent (native lock-file behavior).
+            // Reads, pre-add checks and every other ancestor remain strict.
             guard let last = files.last else { throw MacTrustError.unavailable }
             let current = try PilotLoginFile(path: last.path)
             defer { current.closeFiles() }
             guard current.files.count == files.count else { throw MacTrustError.unavailable }
+            let keychainsPath = String(last.path.dropLast("/login.keychain-db".count))
             for (before, after) in zip(files.dropLast(), current.files.dropLast()) {
-                guard before.info.st_dev == after.info.st_dev, before.info.st_ino == after.info.st_ino,
-                      before.info.st_uid == after.info.st_uid, before.info.st_mode == after.info.st_mode,
-                      before.info.st_nlink == after.info.st_nlink else { throw MacTrustError.unavailable }
+                let allowChild = afterItemAdd && last.path.hasSuffix("/Library/Keychains/login.keychain-db") &&
+                    before.path == keychainsPath
+                guard PilotStoreRules.sameProtectedParent(before.info, after.info, allowSingleChild: allowChild),
+                      before.acl == after.acl else { throw MacTrustError.unavailable }
             }
             return
         }
         for file in files {
             var now = stat()
             guard lstat(file.path, &now) == 0, now.st_dev == file.info.st_dev, now.st_ino == file.info.st_ino,
-                  now.st_uid == file.info.st_uid, now.st_mode == file.info.st_mode, now.st_nlink == file.info.st_nlink else { throw MacTrustError.unavailable }
-            try checkACL(file.fd)
+                  now.st_uid == file.info.st_uid, now.st_gid == file.info.st_gid,
+                  now.st_mode == file.info.st_mode, now.st_nlink == file.info.st_nlink,
+                  try checkACL(file.fd) == file.acl else { throw MacTrustError.unavailable }
         }
     }
 
-    private func checkACL(_ fd: Int32) throws {
+    private func checkACL(_ fd: Int32) throws -> Data {
         errno = 0
         guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
             guard errno == ENOENT else { throw MacTrustError.unavailable }
-            return
+            return Data()
         }
         defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        let size = acl_size(acl)
+        guard size > 0, size <= 65_536 else { throw MacTrustError.unavailable }
+        var snapshot = Data(count: size)
+        let copied = snapshot.withUnsafeMutableBytes { acl_copy_ext($0.baseAddress, acl, size) }
+        guard copied == size else { throw MacTrustError.unavailable }
         var entry: acl_entry_t?
         var selector = Int32(ACL_FIRST_ENTRY.rawValue)
         while true {
             errno = 0
             let status = acl_get_entry(acl, selector, &entry)
-            if status == -1, errno == EINVAL { return } // Darwin's end-of-list.
+            if status == -1, errno == EINVAL { return snapshot } // Darwin's end-of-list.
             guard status == 0, let entry else { throw MacTrustError.unavailable }
             selector = Int32(ACL_NEXT_ENTRY.rawValue)
             var tag = ACL_UNDEFINED_TAG

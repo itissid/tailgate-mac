@@ -67,13 +67,31 @@ final class RuntimeSource: @unchecked Sendable {
     @Test func helperScopeHasOneFixedDistinctServiceAndNoLegacyFallback() {
         let marker = NSObject()
         let query = PilotStoreRules.query(slot: "configuration", keychain: marker, scope: .helper)
-        #expect(query[kSecAttrService as String] as? String == "dev.tailgate.local-review.authority.v1")
+        #expect(query[kSecAttrService as String] as? String == "dev.tailgate.local-review.authority.session.v2")
+        #expect(query[kSecAttrService as String] as? String != "dev.tailgate.local-review.authority.v1")
         #expect(query[kSecAttrService as String] as? String != PilotStoreRules.service)
         #expect((query[kSecMatchSearchList as String] as? [NSObject]) == [marker])
         #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == false)
         #expect(query[kSecUseAuthenticationUI as String] as? String == kSecUseAuthenticationUIFail as String)
         #expect(query[kSecReturnData as String] == nil)
         #expect(query[kSecValueData as String] == nil)
+    }
+
+    @Test func freshReaderQueryHasOnlyNewServiceAndUnchangedRecordAccount() {
+        let marker = NSObject()
+        let query = PilotStoreRules.query(slot: HelperReaderSetup.slot, keychain: marker, scope: .helper)
+        #expect(HelperReaderSetup.slot == "reader-setup-v1")
+        #expect(query[kSecAttrAccount as String] as? String == "reader-setup-v1")
+        #expect(query[kSecAttrService as String] as? String == "dev.tailgate.local-review.authority.session.v2")
+        for retired in ["dev.tailgate.local-review.authority.v1", "dev.tailgate.local-review.pilot.v1"] {
+            #expect(!query.values.contains { ($0 as? String) == retired })
+        }
+        // One scalar service, one explicit file Keychain, no default/search-list
+        // fallback or alternative-item query for old helper/UI namespaces.
+        #expect(query[kSecAttrService as String] is String)
+        #expect((query[kSecMatchSearchList as String] as? [NSObject]) == [marker])
+        #expect(query[kSecMatchItemList as String] == nil)
+        #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == false)
     }
 
     @Test func readinessModeCanNeverAddressSavedConfiguration() throws {

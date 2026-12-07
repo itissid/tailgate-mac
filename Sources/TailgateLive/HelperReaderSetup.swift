@@ -47,7 +47,10 @@ public struct HelperReaderFailure: Error, Codable, Equatable, Sendable, Localize
         case .notConfigured: detail = "Fresh helper setup has not been saved. No network request was made."
         case .alreadyConfigured: detail = "Helper setup already exists. This form cannot overwrite it."
         case .partialConfiguration: detail = "Helper setup is incomplete or invalid. It was not replaced or repaired."
-        case .accessDenied: detail = "Protected-store access was denied or required interaction. Missing setup is not established."
+        case .accessDenied:
+            detail = step == .storeCreate
+                ? "Keychain rejected setup creation or required interaction. This request did not create a setup record."
+                : "Protected-store access was denied or required interaction. Missing setup is not established."
         case .storeUnavailable: detail = "Protected-store access was not confirmed. Missing setup is not established."
         case .saveUnconfirmed: detail = "Helper setup save was not confirmed; the immutable slot may already exist. Check saved setup before trying again."
         case .invalidCredentialInput: detail = "The reader credential is outside supported input bounds."
@@ -206,6 +209,12 @@ extension PilotItems: HelperReaderSetupStorage {}
         catch MacTrustError.replay { return .failed(.init(step: .storeCreate, reason: .alreadyConfigured)) }
         catch {
             let failure = storeFailure(error, step: .storeCreate)
+            // Only the exact SecItemAdd rejection establishes that this request
+            // did not create the item. The same status after add (ACL/filesystem
+            // verification) must retain uncertainty, without another store call.
+            if (items as? any PilotStoreDiagnosticProviding)?.savedSetupStoreDiagnostic.itemAddWasDenied == true {
+                return .failed(failure)
+            }
             return .failed(.init(step: .storeCreate, reason: .saveUnconfirmed, storeDiagnostic: failure.storeDiagnostic))
         }
         try validate() // Revocation after a durable add never deletes/repairs it.
