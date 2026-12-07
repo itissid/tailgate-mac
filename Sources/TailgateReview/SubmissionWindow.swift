@@ -57,15 +57,49 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
     @Published private(set) var lifecycle = SubmissionLifecycle()
     @Published private(set) var purpose = ""
     @Published private(set) var proposal = ""
-    @Published private(set) var review: LiveReview?
+    @Published private(set) var review: PolicyUIReview?
     @Published private(set) var note = "Receiving one bounded proposal. No credentials or network accessed."
     private var frame: Data?
-    private var controller: LiveController?
+    private var reviewDeadline: ContinuousClock.Instant?
+    private var controller: (any PolicyUIBackend)?
     private var work: Task<Void, Never>?
     private var monitor: Task<Void, Never>?
     private var started = false
     private let parent = getppid()
+    private let backendFactory: @MainActor () throws -> any PolicyUIBackend
+    private let emitReceipt: @MainActor (SubmissionReceipt) -> Void
+    private let callerConnected: (() -> Bool)?
+    private let instanceConflict: (() -> Bool)?
+    private let now: () -> ContinuousClock.Instant
+    private let deadline: ContinuousClock.Instant
     private var epoch = UUID()
+
+    init(backendFactory: @escaping @MainActor () throws -> any PolicyUIBackend = { try PolicyUIBackendFactory.open() },
+         emit: @escaping @MainActor (SubmissionReceipt) -> Void = { SubmissionRuntime.emit($0) },
+         callerConnected: (() -> Bool)? = nil, instanceConflict: (() -> Bool)? = nil,
+         now: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.backendFactory = backendFactory; emitReceipt = emit
+        self.callerConnected = callerConnected; self.instanceConflict = instanceConflict
+        self.now = now; deadline = now().advanced(by: .seconds(300))
+    }
+
+    // Shared by the bounded stdio reader and offline model tests. No authority is
+    // created until the operator explicitly requests review.
+    func receive(_ bytes: Data, handoff: AgentHandoff) {
+        guard lifecycle.phase == .receiving else { return }
+        frame = bytes; purpose = handoff.purpose
+        proposal = String(decoding: handoff.proposal, as: UTF8.self)
+        lifecycle.received()
+        note = "Untrusted agent proposal. Review explicitly to fetch and validate policy. Import has not authorized any operation."
+    }
+    private func callerIsPresent() -> Bool {
+        callerConnected?() ?? (getppid() == parent && parent > 1 && !outputDisconnected())
+    }
+    private func canContinue() -> Bool {
+        guard callerIsPresent(), !anotherInstance() else { interrupt(); return false }
+        guard now() < deadline else { interrupt(expired: true); return false }
+        return true
+    }
     var busy: Bool { lifecycle.phase == .receiving || lifecycle.phase == .reviewing || lifecycle.phase == .executing }
 
     func start() {
@@ -73,13 +107,11 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
         signal(SIGPIPE, SIG_IGN)
         // Direct invocations also refuse to share a UI session with another instance.
         guard !anotherInstance() else { finish(.rejected); return }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(300))
         monitor = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 guard let self else { return }
-                if getppid() != self.parent || self.parent <= 1 || self.outputDisconnected() { self.interrupt(); return }
-                if ContinuousClock.now >= deadline { self.interrupt(expired: true); return }
+                guard self.canContinue() else { return }
             }
         }
         work = Task { [weak self] in
@@ -87,66 +119,77 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
             guard let self, !Task.isCancelled, self.lifecycle.phase == .receiving else { return }
             switch result {
             case .success(let (bytes, handoff)):
-                self.frame = bytes; self.purpose = handoff.purpose
-                self.proposal = String(decoding: handoff.proposal, as: UTF8.self)
-                self.lifecycle.received()
-                self.note = "Untrusted agent proposal. Review explicitly to fetch and validate policy. Import has not authorized any operation."
+                self.receive(bytes, handoff: handoff)
             case .failure: self.finish(.rejected)
             }
         }
     }
     private func anotherInstance() -> Bool {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "dev.tailgate.mac").contains { $0.processIdentifier != getpid() }
+        if let instanceConflict { return instanceConflict() }
+        let identifier = Bundle.main.bundleIdentifier ?? "dev.tailgate.mac"
+        return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains { $0.processIdentifier != getpid() }
     }
     private func outputDisconnected() -> Bool {
         var p = pollfd(fd: STDOUT_FILENO, events: 0, revents: 0)
         return Darwin.poll(&p, 1, 0) > 0 && p.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0
     }
     func prepare() {
-        guard let frame, !anotherInstance(), lifecycle.beginReview() else { return }
+        guard let frame, canContinue(), lifecycle.beginReview() else { return }
         let expected = epoch
-        // This is the first use of the trusted authority. No setup secrets accepted.
-        do {
-            let c = try LiveController()
-            guard try c.configured() else { finish(.rejected); return }
-            controller = c
-        } catch { finish(.rejected); return }
+        // Only the factory chooses local-helper vs Developer ID. Helper failure
+        // is terminal; this window never falls back to in-process authority.
+        do { controller = try backendFactory() }
+        catch { finish(.rejected); return }
         note = "Reading current policy and checking the candidate. No write approved."
         work = Task { [weak self] in
-            guard let self, let controller = self.controller else { return }
+            guard let self, let controller = self.controller, !Task.isCancelled,
+                  self.epoch == expected, self.canContinue() else { return }
             do {
-                let plan = try await controller.prepare(handoff: frame)
-                guard !Task.isCancelled, self.epoch == expected, self.lifecycle.reviewed() else { return }
-                self.review = plan; self.note = "Inspect the complete request. Approve authorizes one policy write only; it does not enroll a device."
+                guard try await controller.configured(), !Task.isCancelled,
+                      self.epoch == expected, self.canContinue() else {
+                    if self.epoch == expected { self.finish(.rejected) }
+                    return
+                }
+                let plan = try await controller.prepare(proposal: Data(self.proposal.utf8), handoff: frame)
+                guard !Task.isCancelled, self.epoch == expected, self.canContinue(), self.lifecycle.reviewed() else { return }
+                self.review = plan
+                self.reviewDeadline = self.now().advanced(by: .seconds(120))
+                self.note = "Inspect the complete request. Approve authorizes one policy write only; it does not enroll a device."
             } catch { guard self.epoch == expected else { return }; self.finish(.rejected) }
         }
     }
     func approve() {
-        guard let controller, let plan = review, !anotherInstance(), lifecycle.beginExecution() else { return }
+        guard let controller, let plan = review, canContinue() else { return }
+        guard let reviewDeadline, now() < reviewDeadline else { finish(.expired); return }
+        guard lifecycle.beginExecution() else { return }
         let expected = epoch
         note = "Awaiting Touch ID, then one conditional write. Closing now returns an unconfirmed outcome."
         work = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.epoch == expected, self.canContinue() else { return }
             do {
-                _ = try await controller.execute(plan)
-                guard self.epoch == expected else { return }
+                _ = try await controller.approve(plan)
+                guard !Task.isCancelled, self.epoch == expected, self.canContinue() else { return }
                 self.finish(.applied)
             } catch {
                 guard self.epoch == expected else { return }
-                let result: SubmissionReceipt.Status
-                switch error as? LiveFailure {
-                case .stale: result = .stale
-                case .signature: result = .declined
-                case .obsolete, .settings, .read, .invalid, .keyDisabled, .untrusted, .validation, .busy, .enrollment, .noReceipt,
-                     .setupTailnet, .setupVM, .setupSource, .setupNodeKey,
-                     .setupReadIDLength, .setupReadIDCharacters, .setupReadSecretLength, .setupReadSecretCharacters,
-                     .setupWriteIDLength, .setupWriteIDCharacters, .setupWriteSecretLength, .setupWriteSecretCharacters,
-                     .setupSameIDs, .setupSameSecrets, .setupAlreadyProvisioned, .setupSaveUnconfirmed, .setupReadUnconfirmed:
-                    result = .rejected
-                case .blocked, .unknown, .none: result = .unknown
-                }
-                self.finish(result)
+                self.finish(Self.executionReceipt(for: error))
             }
+        }
+    }
+    static func executionReceipt(for error: Error) -> SubmissionReceipt.Status {
+        // A helper connection may fail after dispatch. Its deliberately coarse
+        // error cannot prove no write occurred, so never retry or report rejection.
+        if error is HelperXPCFailure { return .unknown }
+        switch error as? LiveFailure {
+        case .stale: return .stale
+        case .signature: return .declined
+        case .obsolete, .settings, .read, .invalid, .keyDisabled, .untrusted, .validation, .busy, .enrollment, .noReceipt,
+             .setupTailnet, .setupVM, .setupSource, .setupNodeKey,
+             .setupReadIDLength, .setupReadIDCharacters, .setupReadSecretLength, .setupReadSecretCharacters,
+             .setupWriteIDLength, .setupWriteIDCharacters, .setupWriteSecretLength, .setupWriteSecretCharacters,
+             .setupSameIDs, .setupSameSecrets, .setupAlreadyProvisioned, .setupSaveUnconfirmed, .setupReadUnconfirmed:
+            return .rejected
+        case .blocked, .unknown, .none: return .unknown
         }
     }
     func interrupt(expired: Bool = false) {
@@ -156,9 +199,10 @@ private func receiveSubmission() throws -> (Data, AgentHandoff) {
     private func finish(_ status: SubmissionReceipt.Status) {
         guard let receipt = lifecycle.finish(status) else { return }; end(receipt)
     }
-    private func end(_ receipt: SubmissionReceipt) -> Never {
-        epoch = UUID(); controller?.discard(); work?.cancel(); monitor?.cancel()
-        SubmissionRuntime.emit(receipt)
+    private func end(_ receipt: SubmissionReceipt) {
+        epoch = UUID(); controller?.close(); controller = nil; review = nil; reviewDeadline = nil
+        work?.cancel(); monitor?.cancel()
+        emitReceipt(receipt)
     }
 }
 

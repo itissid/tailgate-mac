@@ -78,6 +78,30 @@ private func validLookupName(_ text: String) -> Bool {
     private var started = false
     private var epoch = UUID()
     private let parent = getppid()
+    private let bundleIdentifier: String?
+    private let controllerFactory: @MainActor () throws -> DeviceLookupController
+    private let emitResult: @MainActor (Data, Int32) -> Void
+    private let instanceConflict: (() -> Bool)?
+
+    init(bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+         controllerFactory: @escaping @MainActor () throws -> DeviceLookupController = { try DeviceLookupController() },
+         emit: @escaping @MainActor (Data, Int32) -> Void = { LookupRuntime.emit($0, code: $1) },
+         instanceConflict: (() -> Bool)? = nil) {
+        self.bundleIdentifier = bundleIdentifier; self.controllerFactory = controllerFactory
+        emitResult = emit; self.instanceConflict = instanceConflict
+    }
+
+    func receive(_ bytes: Data) {
+        guard phase == .receiving else { return }
+        query = bytes; request = String(decoding: bytes, as: UTF8.self)
+        guard bundleIdentifier != PolicyUIBackendFactory.localIdentifier else {
+            note = "Local helper device disclosure is not available. No lookup, credential read, or disclosure was attempted."
+            finish("rejected")
+            return
+        }
+        phase = .waiting
+        note = "No lookup has run. Fetching uses your saved read-only credential; it does not disclose the result to the caller."
+    }
     var busy: Bool { phase == .receiving || phase == .fetching || phase == .approving }
 
     func start() {
@@ -98,14 +122,14 @@ private func validLookupName(_ text: String) -> Bool {
             guard let self, !Task.isCancelled, self.phase == .receiving else { return }
             switch result {
             case .success(let bytes):
-                self.query = bytes; self.request = String(decoding: bytes, as: UTF8.self)
-                self.phase = .waiting; self.note = "No lookup has run. Fetching uses your saved read-only credential; it does not disclose the result to the caller."
+                self.receive(bytes)
             case .failure: self.finish("rejected")
             }
         }
     }
     private func anotherInstance() -> Bool {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "dev.tailgate.mac").contains { $0.processIdentifier != getpid() }
+        if let instanceConflict { return instanceConflict() }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier ?? "dev.tailgate.mac").contains { $0.processIdentifier != getpid() }
     }
     private func outputDisconnected() -> Bool {
         var p = pollfd(fd: STDOUT_FILENO, events: 0, revents: 0)
@@ -114,7 +138,8 @@ private func validLookupName(_ text: String) -> Bool {
     func fetch() {
         guard phase == .waiting, let query, !anotherInstance() else { return }
         phase = .fetching
-        do { controller = try DeviceLookupController() } catch { finish("rejected"); return }
+        guard bundleIdentifier != PolicyUIBackendFactory.localIdentifier else { finish("rejected"); return }
+        do { controller = try controllerFactory() } catch { finish("rejected"); return }
         let expected = epoch
         note = "Fetching an exact-name result for your local review. Nothing has been disclosed to Pi."
         work = Task { [weak self] in
@@ -128,6 +153,7 @@ private func validLookupName(_ text: String) -> Bool {
         }
     }
     func approve() {
+        guard bundleIdentifier != PolicyUIBackendFactory.localIdentifier else { finish("rejected"); return }
         guard phase == .reviewing, let plan = review, let controller, !anotherInstance() else { return }
         phase = .approving; let expected = epoch
         note = "Awaiting fresh approval to disclose these fields. Closing returns no data."
@@ -147,9 +173,9 @@ private func validLookupName(_ text: String) -> Bool {
         // All failures have identical data-free shape; even a match count is private.
         end(Data("{\"version\":1,\"status\":\"\(status)\"}\n".utf8), code: status == "unknown" ? 3 : 2)
     }
-    private func end(_ data: Data, code: Int32) -> Never {
+    private func end(_ data: Data, code: Int32) {
         phase = .finished; epoch = UUID(); controller?.discard(); work?.cancel(); monitor?.cancel()
-        LookupRuntime.emit(data, code: code)
+        emitResult(data, code)
     }
 }
 
