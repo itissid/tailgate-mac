@@ -298,6 +298,26 @@ def begin_create(directory, candidate, *, fresh_install_verified):
     return _transaction(directory, action)
 
 
+def begin_readonly_create(directory, candidate, *, readonly_release_verified):
+    """First HELPER manifest for a reviewed read-only legacy-to-helper release.
+
+    Unlike begin_create(), this does not assert a first-ever authority install or
+    resolved legacy history. The installer must verify the pinned legacy app/pin,
+    reviewed read-only release and quiescence outside this library. READY pins
+    identities only; neither this entry point nor its manifest admits writes.
+    No existing helper manifest (even BLOCKED) may be adopted or replaced here.
+    """
+    candidate = validate(candidate)
+    require(candidate['state'] == 'blocked' and candidate['generation'] == '00000000000000000001'
+            and callable(readonly_release_verified))
+    def action(parent):
+        require(not _present(parent, MANIFEST_NAME))
+        require(readonly_release_verified() is True)
+        _publish(parent, candidate, replacing=False)
+        return candidate
+    return _transaction(directory, action)
+
+
 def begin_rotation(directory, expected, *, ui_cdhash):
     expected = validate(expected)
     candidate = rotation(expected, ui_cdhash=ui_cdhash)
