@@ -10,26 +10,60 @@ import Security
 @MainActor final class PilotItems {
     private let path: String
     private let appPath: String
+    private let scope: PilotStoreRules.Scope
+    private let helperSource: HelperXPCSnapshotSource?
+    private let helperSnapshot: HelperXPCSnapshot?
     private(set) var diagnostic = PilotStoreDiagnostic()
 
+    /// Retained for the installed-binary scratch readiness check only. This mode
+    /// cannot address saved configuration, authority records or write history.
     init() throws {
         try LocalInstall.validate()
+        scope = .readiness
+        helperSource = nil
+        helperSnapshot = nil
         appPath = Bundle.main.bundleURL.path
         path = try PilotStoreRules.loginPath(home: Self.accountHome())
         // No Keychain open, unlock, cache, item access or provisioning here.
     }
 
+    /// Helper-only storage, never selected by a client or a fallback. The default
+    /// source verifies the real fixed helper bundle/path and running signature.
+    /// Missing manifest or cutover failure rejects before any Keychain operation.
+    init(helperSource: @escaping HelperXPCSnapshotSource = HelperInstallSnapshot.source(for: .authority)) throws {
+        helperSnapshot = try helperSource()
+        self.helperSource = helperSource
+        scope = .helper
+        appPath = Bundle.main.bundleURL.path
+        path = try PilotStoreRules.loginPath(home: Self.accountHome())
+    }
+
+    private func validateInstalledIdentity() throws {
+        if scope == .helper {
+            guard let helperSource, let helperSnapshot,
+                  try helperSource() == helperSnapshot else { throw MacTrustError.untrustedApplication }
+        } else {
+            try LocalInstall.validate()
+        }
+    }
+
+    private func validateScope(_ slot: String) throws {
+        if scope == .readiness { try PilotStoreRules.validateReadinessSlot(slot) }
+    }
+
     func add(_ slot: String, _ value: Data) throws {
         diagnostic.begin(.input)
         try PilotStoreRules.validate(slot: slot, value: value)
+        try validateScope(slot)
         try withKeychain { keychain in
             diagnostic.begin(.aclBuild)
             let access = try restrictedAccess()
-            var query = PilotStoreRules.query(slot: slot, keychain: keychain)
+            var query = PilotStoreRules.query(slot: slot, keychain: keychain, scope: scope)
             query.removeValue(forKey: kSecMatchSearchList as String)
             query[kSecUseKeychain as String] = keychain
             query[kSecAttrAccess as String] = access
             query[kSecValueData as String] = value
+            try validateInstalledIdentity()
             diagnostic.begin(.itemAdd)
             try check(SecItemAdd(query as CFDictionary, nil))
             _ = try find(slot, in: keychain) // Verify the persisted ACL without reading the secret.
@@ -40,10 +74,12 @@ import Security
     func get(_ slot: String) throws -> Data {
         diagnostic.begin(.input)
         try PilotStoreRules.validate(slot: slot)
+        try validateScope(slot)
         return try withKeychain { keychain in
             let item = try find(slot, in: keychain)
             var length: UInt32 = 0
             var bytes: UnsafeMutableRawPointer?
+            try validateInstalledIdentity()
             diagnostic.begin(.itemRead)
             try check(SecKeychainItemCopyAttributesAndData(item, nil, nil, nil, &length, &bytes))
             defer { SecKeychainItemFreeAttributesAndData(nil, bytes) }
@@ -55,8 +91,10 @@ import Security
     func replace(_ slot: String, _ value: Data) throws {
         diagnostic.begin(.input)
         try PilotStoreRules.validate(slot: slot, value: value)
+        try validateScope(slot)
         try withKeychain { keychain in
             let item = try find(slot, in: keychain)
+            try validateInstalledIdentity()
             diagnostic.begin(.itemReplace)
             try value.withUnsafeBytes { bytes in
                 try check(SecKeychainItemModifyAttributesAndData(item, nil, UInt32(bytes.count), bytes.baseAddress))
@@ -67,8 +105,10 @@ import Security
     func delete(_ slot: String) throws {
         diagnostic.begin(.input)
         try PilotStoreRules.validate(slot: slot)
+        try validateScope(slot)
         try withKeychain { keychain in
             let item = try find(slot, in: keychain)
+            try validateInstalledIdentity()
             diagnostic.begin(.itemDelete)
             try check(SecKeychainItemDelete(item))
         }
@@ -84,7 +124,7 @@ import Security
 
     private func find(_ slot: String, in keychain: SecKeychain) throws -> SecKeychainItem {
         diagnostic.begin(.itemFind)
-        var query = PilotStoreRules.query(slot: slot, keychain: keychain)
+        var query = PilotStoreRules.query(slot: slot, keychain: keychain, scope: scope)
         query[kSecReturnRef as String] = true
         // Refuse ambiguous matches instead of selecting an arbitrary first item.
         query[kSecMatchLimit as String] = kSecMatchLimitAll
@@ -106,7 +146,7 @@ import Security
 
     private func trustedApplication() throws -> SecTrustedApplication {
         // Signer/installation policy belongs to LocalInstall, not this store.
-        do { try LocalInstall.validate() } catch {
+        do { try validateInstalledIdentity() } catch {
             diagnostic.note(.trustedApplicationIdentity)
             throw error
         }
@@ -197,7 +237,7 @@ import Security
 
     private func withKeychain<T>(_ body: (SecKeychain) throws -> T) throws -> T {
         diagnostic.begin(.identity)
-        try LocalInstall.validate()
+        try validateInstalledIdentity()
         // The legacy APIs below do not all accept a per-call UI flag. Suppress
         // interaction for this synchronous MainActor scope and restore the prior
         // process setting. No password is collected or passed to an unlock API.
@@ -218,6 +258,7 @@ import Security
         let result = try body(keychain)
         diagnostic.begin(.filesystemAfter)
         try lease.revalidate(allowDatabaseReplacement: true)
+        try validateInstalledIdentity()
         return result
     }
 
@@ -334,6 +375,15 @@ struct PilotStoreDiagnostic {
 /// Pure policy shared with fake-only tests; never performs a Keychain operation.
 enum PilotStoreRules {
     static let service = "dev.tailgate.local-review.pilot.v1"
+    enum Scope {
+        case readiness, helper
+        var service: String {
+            switch self {
+            case .readiness: return PilotStoreRules.service
+            case .helper: return "dev.tailgate.local-review.authority.v1"
+            }
+        }
+    }
     static let maximumValueSize = 1_048_576
     static let authorizations: [String] = [kSecACLAuthorizationDecrypt, kSecACLAuthorizationDelete,
         kSecACLAuthorizationKeychainItemRead, kSecACLAuthorizationKeychainItemModify,
@@ -400,6 +450,10 @@ enum PilotStoreRules {
         return covered == Set(authorizations) ? nil : .missingRights
     }
 
+    static func validateReadinessSlot(_ slot: String) throws {
+        try validateScratch(slot: slot)
+    }
+
     static func validateScratch(slot: String) throws {
         let prefix = "self-check-"
         guard slot.utf8.count == prefix.utf8.count + 36, slot.hasPrefix(prefix),
@@ -420,9 +474,9 @@ enum PilotStoreRules {
     }
 
     @available(macOS, deprecated: 11.0, message: "Legacy Keychain query UI suppression, in addition to the scoped process guard.")
-    static func query(slot: String, keychain: Any) -> [String: Any] {
+    static func query(slot: String, keychain: Any, scope: Scope = .readiness) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service, kSecAttrAccount as String: slot,
+         kSecAttrService as String: scope.service, kSecAttrAccount as String: slot,
          kSecMatchSearchList as String: [keychain],
          kSecUseDataProtectionKeychain as String: false,
          kSecAttrSynchronizable as String: false,

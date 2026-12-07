@@ -28,7 +28,7 @@ BINARY = APP + '/Contents/MacOS/TailgateReview'
 PLIST = APP + '/Contents/Info.plist'
 MANIFEST = 'local-review.json'
 # Deliberately reviewed, dependency/plugin-free manifest. Changes need code review.
-PACKAGE_SHA256 = '9b4416a96a9ac6511a234a49ef3e9c2e49c60162e7baa0dd72f9aca9eb1f5d90'
+PACKAGE_SHA256 = '57d86bb5fc56c05c6833e2d8e608a8351447c5c17f5bb08a3af0c6cf70d9ab6d'
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_BINARY = 128 * 1024 * 1024
 INFO = {
