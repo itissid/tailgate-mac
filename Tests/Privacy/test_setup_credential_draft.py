@@ -39,8 +39,10 @@ class SetupFormWiringTests(unittest.TestCase):
         button = 'Button("Save setup privately on this Mac") { model.saveConfiguration() }'
         self.assertTrue(button in source, 'Save button must use the real model')
         wrapper = source.split('    func saveConfiguration()', 1)[1].split('    func saveConfiguration(using', 1)[0]
-        self.assertTrue('saveConfiguration {' in wrapper and 'try controller.configure(' in wrapper,
-                        'real controller storage must share the tested state transition')
+        self.assertTrue('try await backend.configure(setup)' in wrapper and 'self.setupSaved()' in wrapper
+                        and 'self.setupFailed(error)' in wrapper,
+                        'real async backend storage must share the tested state transition')
+        self.assertNotIn('LiveController(', source, 'the model must not directly create credential authority')
 
     def test_view_close_and_inactive_hooks_clear_or_mask(self):
         source = LIVE_UI.read_text()
@@ -94,7 +96,8 @@ class SetupFormBehaviorTests(unittest.TestCase):
         result = subprocess.run([
             '/usr/bin/swiftc', '-parse-as-library', '-module-cache-path', str(scratch / 'cache'),
             '-I', str(products / 'Modules'),
-            str(LIVE_UI), str(ROOT / 'Sources/TailgateReview/LookupProvisionForm.swift'),
+            str(LIVE_UI), str(ROOT / 'Sources/TailgateReview/HelperPolicyUI.swift'),
+            str(ROOT / 'Sources/TailgateReview/LookupProvisionForm.swift'),
             str(ROOT / 'Tests/SetupUX/SetupFormHarness.swift'),
             *map(str, objects), '-o', str(cls.binary)
         ], cwd=scratch, env=cls.env, capture_output=True, text=True, timeout=120)
@@ -143,6 +146,36 @@ class SetupFormBehaviorTests(unittest.TestCase):
 
     def test_inactive_save_does_not_touch_authority_or_erase_input(self):
         self.scenario('inactive-save')
+
+    def test_helper_only_local_factory_and_preserved_production_route(self):
+        self.scenario('helper-no-fallback')
+
+    def test_actual_helper_client_denied_source_never_opens_direct_authority(self):
+        self.scenario('helper-real-client-source-denied')
+
+    def test_helper_inert_until_action_and_missing_never_falls_back(self):
+        self.scenario('helper-inert-missing')
+
+    def test_helper_legacy_blocked_does_not_offer_replacement(self):
+        self.scenario('helper-legacy-blocked')
+
+    def test_helper_actual_async_save_failure_retains_then_success_clears(self):
+        self.scenario('helper-save-retains')
+
+    def test_helper_approval_is_exact_displayed_bytes_and_tap_only(self):
+        self.scenario('helper-review-approval')
+
+    def test_helper_discard_closes_remote_session_and_removes_approval(self):
+        self.scenario('helper-discard-revokes')
+
+    def test_helper_cancel_suspended_prepare_revokes_remote_review(self):
+        self.scenario('helper-cancel-suspended')
+
+    def test_helper_close_suspended_save_cannot_restore_credentials_or_state(self):
+        self.scenario('helper-close-suspended-save')
+
+    def test_helper_altered_review_reply_cannot_enable_approval(self):
+        self.scenario('helper-reject-altered-review')
 
 
 if __name__ == '__main__':

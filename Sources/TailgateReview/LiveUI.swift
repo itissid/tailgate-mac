@@ -24,7 +24,7 @@ import UniformTypeIdentifiers
     @Published var writeSecret = ""
     @Published private(set) var proposal = ""
     @Published private(set) var importedPurpose: String?
-    @Published var review: LiveReview?
+    @Published var review: PolicyUIReview?
     @Published var active = false
     @Published var isConfigured = false
     @Published var busy = false
@@ -33,7 +33,15 @@ import UniformTypeIdentifiers
     }
     @Published var status = "Live mode is inactive. No credentials or network have been accessed."
 
-    private var controller: LiveController?
+    private var controller: (any PolicyUIBackend)?
+    private let openBackend: () throws -> any PolicyUIBackend
+    let usesHelper: Bool
+
+    init(bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+         openBackend: (() throws -> any PolicyUIBackend)? = nil) {
+        usesHelper = bundleIdentifier == PolicyUIBackendFactory.localIdentifier
+        self.openBackend = openBackend ?? { try PolicyUIBackendFactory.open(bundleIdentifier: bundleIdentifier) }
+    }
     private var importedHandoff: Data?
     private var epoch = UUID()
     private var taskID: UUID?
@@ -46,37 +54,60 @@ import UniformTypeIdentifiers
 
     func activate() {
         guard !busy, !active else { return }
-        do {
-            // This user action is the first point at which trust checks or Keychain
-            // access are permitted. No view initializer or onAppear calls this.
-            let opened = try LiveController()
-            let ready = try opened.configured()
-            controller = opened
-            active = true
-            isConfigured = ready
-            setupExpanded = !ready
-            status = ready
-                ? "Trusted live session opened with saved setup. No policy request has been sent."
-                : "Trusted live session opened without saved setup. Complete private setup before preparing a proposal. No policy request has been sent."
-        } catch {
-            controller = nil
-            isConfigured = false
-            status = safeMessage(error, fallback: "Live mode could not open. Use a properly signed and provisioned release app with its required Mac security settings. No policy request was sent.")
+        busy = true
+        let id = UUID(), currentEpoch = epoch
+        taskID = id
+        task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.finishTask(id) }
+            var opened: (any PolicyUIBackend)?
+            do {
+                // The first explicit action is also the first helper/authority access.
+                let backend = try self.openBackend()
+                opened = backend
+                let ready = try await backend.configured()
+                guard self.epoch == currentEpoch, !Task.isCancelled else { backend.close(); return }
+                self.controller = backend
+                self.active = true
+                self.isConfigured = ready
+                self.setupExpanded = !ready
+                self.status = ready
+                    ? "Trusted live session opened with saved setup. No policy request has been sent."
+                    : "Trusted live session opened without saved setup. Complete private setup before preparing a proposal. No policy request has been sent."
+            } catch {
+                opened?.close()
+                guard self.epoch == currentEpoch, !Task.isCancelled else { return }
+                self.controller = nil
+                self.active = false
+                self.isConfigured = false
+                self.status = self.safeMessage(error, fallback: "Live mode could not open. The installed authority is unavailable or unverified. No policy request was sent.")
+            }
         }
     }
 
     func saveConfiguration() {
         remaskCredentials()
-        guard let controller else { return }
-        saveConfiguration {
-            try controller.configure(tailnet: tailnet, vm: vm, source: source,
-                                     readClientID: readClientID, readSecret: readSecret,
-                                     writeClientID: writeClientID, writeSecret: writeSecret)
+        guard !busy, completeSetup, controller != nil else { return }
+        invalidateReview()
+        let setup = HelperSetupPayload(tailnet: tailnet, proposalLabel: vm, sourceTag: source,
+                                       readClientID: readClientID, readSecret: readSecret,
+                                       writeClientID: writeClientID, writeSecret: writeSecret)
+        start { [weak self] backend, currentEpoch in
+            do {
+                try await backend.configure(setup)
+                guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
+                self.setupSaved()
+            } catch {
+                guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
+                self.review = nil
+                self.setupFailed(error)
+            }
         }
     }
 
-    // The production controller and dummy-only UI tests share this exact state
-    // transition. The closure does not grant an alternate storage/API authority.
+    // Dummy-only synchronous seam for the pre-existing form regression cases.
+    // Actual backend save is asynchronous and separately tested; both routes share
+    // only success/failure effects. This closure is not an IPC/storage authority.
     func saveConfiguration(using save: () throws -> Void) {
         remaskCredentials()
         guard !busy, completeSetup else { return }
@@ -85,14 +116,23 @@ import UniformTypeIdentifiers
         defer { busy = false }
         do {
             try save()
-            clearCredentials()
-            setupExpanded = false
-            isConfigured = true
-            status = "Configuration saved to the app's private Keychain storage. Credential fields have been cleared. No policy request was sent."
+            setupSaved()
         } catch {
-            status = safeMessage(error, fallback: "Configuration was not confirmed. No policy request was sent.")
-                + " Entered values remain in this open form so you can correct the setup. They are cleared when you close the live session."
+            setupFailed(error)
         }
+    }
+
+    private func setupSaved() {
+        clearCredentials()
+        setupExpanded = false
+        isConfigured = true
+        status = "Configuration saved to the app's private Keychain storage. Credential fields have been cleared. No policy request was sent."
+    }
+
+    private func setupFailed(_ error: Error) {
+        remaskCredentials()
+        status = safeMessage(error, fallback: "Configuration was not confirmed. No policy request was sent.")
+            + " Entered values remain in this open form so you can correct the setup. They are cleared when you close the live session."
     }
 
     func toggleCredentialVisibility(_ field: CredentialField) {
@@ -114,11 +154,23 @@ import UniformTypeIdentifiers
     }
 
     func loadPilotExample() {
-        guard !busy, isConfigured, let controller else { return }
-        do {
-            editProposal(String(decoding: try controller.exampleProposal(), as: UTF8.self))
-            status = "Draft only: your existing source tag → a fresh pilot tag, TCP 443; deny tests on 22 and 80. No request has been sent."
-        } catch { status = safeMessage(error, fallback: "Could not create a pilot example for this configuration.") }
+        guard !busy, isConfigured, controller != nil else { return }
+        invalidateReview()
+        start { [weak self] backend, currentEpoch in
+            do {
+                let bytes = try await backend.exampleProposal()
+                guard let self, self.epoch == currentEpoch, !Task.isCancelled,
+                      let text = String(data: bytes, encoding: .utf8) else { return }
+                self.importedHandoff = nil
+                self.importedPurpose = nil
+                self.proposal = text
+                self.status = "Draft only: your existing source tag → a fresh pilot tag, TCP 443; deny tests on 22 and 80. No request has been sent."
+            } catch {
+                guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
+                self.review = nil
+                self.status = self.safeMessage(error, fallback: "Could not create a pilot example for this configuration.")
+            }
+        }
     }
 
     func importHandoff() {
@@ -187,7 +239,7 @@ import UniformTypeIdentifiers
     }
 
     private func safeMessage(_ error: Error, fallback: String) -> String {
-        (error as? SavedSetupReadFailure)?.errorDescription ?? (error as? LiveReadFailure)?.errorDescription ?? (error as? LiveFailure)?.errorDescription ?? fallback
+        (error as? PolicyUIStatusFailure)?.errorDescription ?? (error as? HelperXPCFailure)?.errorDescription ?? (error as? SavedSetupReadFailure)?.errorDescription ?? (error as? LiveReadFailure)?.errorDescription ?? (error as? LiveFailure)?.errorDescription ?? fallback
     }
 
     private func clearCredentials() {
@@ -198,7 +250,7 @@ import UniformTypeIdentifiers
         writeSecret = ""
     }
 
-    private func start(_ operation: @escaping @MainActor (LiveController, UUID) async -> Void) {
+    private func start(_ operation: @escaping @MainActor (any PolicyUIBackend, UUID) async -> Void) {
         guard !busy, let controller else { return }
         busy = true
         let id = UUID(), currentEpoch = epoch
@@ -224,12 +276,7 @@ import UniformTypeIdentifiers
         status = "Reading the current policy and checking this candidate. No policy write is authorized."
         start { [weak self] controller, currentEpoch in
             do {
-                let prepared: LiveReview
-                if let handoff {
-                    prepared = try await controller.prepare(handoff: handoff)
-                } else {
-                    prepared = try await controller.prepare(proposal: input)
-                }
+                let prepared = try await controller.prepare(proposal: input, handoff: handoff)
                 guard let self else { return }
                 guard self.epoch == currentEpoch, !Task.isCancelled else {
                     controller.discard(); return
@@ -238,6 +285,8 @@ import UniformTypeIdentifiers
                 self.status = "Review the complete immutable diff and request below. No write happens until you explicitly approve with Touch ID."
             } catch {
                 guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
+                controller.discard()
+                self.review = nil
                 self.status = self.safeMessage(error, fallback: "The proposal could not be prepared or validated. Check the saved setup and supported policy format. No write was authorized.")
             }
         }
@@ -253,7 +302,7 @@ import UniformTypeIdentifiers
                 if let self, self.epoch == currentEpoch { self.review = nil }
             }
             do {
-                let receipt = try await controller.execute(approved)
+                let receipt = try await controller.approve(approved)
                 guard let self, self.epoch == currentEpoch, !Task.isCancelled else { return }
                 // The controller's receipt contract is sanitized status only.
                 self.status = receipt + " Independently reading back the current policy…"
@@ -296,7 +345,11 @@ import UniformTypeIdentifiers
         proposal = ""
         importedHandoff = nil
         importedPurpose = nil
+        controller?.close()
         controller = nil
+        busy = false
+        taskID = nil
+        task = nil
         active = false
         isConfigured = false
         status = "Live session closed and pending review invalidated. Any uncertain prior write must be reconciled before another write."
@@ -382,7 +435,12 @@ import UniformTypeIdentifiers
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     configuration
-                    LookupProvisionForm().disabled(model.busy)
+                    if model.usesHelper {
+                        Text("Optional device lookup is unavailable until helper disclosure review is supported.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        LookupProvisionForm().disabled(model.busy)
+                    }
                     HStack {
                         Text("Proposal JSON").font(.headline)
                         Spacer()
