@@ -67,7 +67,11 @@ class HelperLayoutTests(unittest.TestCase):
         self.assertEqual(helper['CFBundleIdentifier'], 'dev.tailgate.local-review.authority')
         self.assertEqual(helper['CFBundleExecutable'], 'TailgateAuthority')
         self.assertEqual(helper['CFBundlePackageType'], 'XPC!')
-        self.assertEqual(helper['XPCService'], {'RunLoopType': 'NSRunLoop', 'ServiceType': 'Application'})
+        # A private service must join the GUI's security session to see a Keychain
+        # the operator has already unlocked. It must not unlock it itself.
+        self.assertEqual(helper['XPCService'], {'RunLoopType': 'NSRunLoop', 'ServiceType': 'Application',
+                                                'JoinExistingSession': True})
+        self.assertIs(helper['XPCService']['JoinExistingSession'], True)
         self.assertNotIn('MachServices', helper)
         self.assertNotEqual(m.UI_BINARY, m.HELPER_BINARY)
 

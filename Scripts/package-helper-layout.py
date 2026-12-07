@@ -59,7 +59,10 @@ HELPER_INFO = {
     'CFBundleIdentifier': HELPER_ID, 'CFBundleExecutable': 'TailgateAuthority',
     'CFBundlePackageType': 'XPC!', 'CFBundleVersion': '1',
     'LSMinimumSystemVersion': '13.0',
-    'XPCService': {'RunLoopType': 'NSRunLoop', 'ServiceType': 'Application'},
+    # Share the login security session (not other apps' item grants). Without this
+    # a per-app XPC helper can see the user's unlocked login Keychain as locked.
+    'XPCService': {'RunLoopType': 'NSRunLoop', 'ServiceType': 'Application',
+                   'JoinExistingSession': True},
 }
 
 
