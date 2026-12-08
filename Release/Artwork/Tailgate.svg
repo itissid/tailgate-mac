@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Tailgate — TG</title>
+  <desc>An ivory T and sea-glass G on a deep teal macOS tile. The open right side of the G forms a gate.</desc>
+  <defs>
+    <linearGradient id="tile" x1="0" x2="1" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#215654"/><stop offset="0.57" stop-color="#123f41"/><stop offset="1" stop-color="#092b33"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" x2="0.45" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#a8e3d4" stop-opacity=".30"/><stop offset="1" stop-color="#9accbc" stop-opacity=".09"/>
+    </linearGradient>
+    <path id="plate" d="M318 100H706C843 100 924 181 924 318V706C924 843 843 924 706 924H318C181 924 100 843 100 706V318C100 181 181 100 318 100Z"/>
+    <linearGradient id="sea" x1="0" x2="0.9" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#b6f7d7"/><stop offset="1" stop-color="#72d9b4"/>
+    </linearGradient>
+  </defs>
+  <!-- Soft edge and inset highlight stay inside the conventional Mac icon margin. -->
+  <use href="#plate" transform="translate(0 10)" fill="#062025" opacity=".13"/>
+  <use href="#plate" fill="url(#tile)" stroke="url(#rim)" stroke-width="6"/>
+  <!-- Original letter outlines: no font dependency. Square terminals on T echo the gate post. -->
+  <path fill="#fff4de" d="M209 352H504V433H404V672H310V433H209Z"/>
+  <!-- An open aperture and short, squared return distinguish G from C at Dock sizes. -->
+  <path fill="url(#sea)" d="M810 406L746 461C724 437 699 425 666 425C614 425 581 461 581 513C581 565 616 600 666 600C691 600 710 595 729 584V554H658V485H811V626C774 658 727 679 665 679C561 679 493 611 493 513C493 416 566 345 665 345C727 345 776 365 810 406Z"/>
+</svg>

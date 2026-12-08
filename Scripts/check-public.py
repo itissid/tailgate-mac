@@ -149,6 +149,12 @@ def is_text(data: bytes) -> bool:
     return 0 not in data
 
 
+def reviewed_artwork(path: str, data: bytes) -> bool:
+    # One original, rendered and inspected image. Never exempt a file by extension.
+    return (path == "Release/Artwork/Tailgate.icns" and data[:4] == b"icns" and
+            hashlib.sha256(data).hexdigest() == "12e9e599106bad50c159f4c5cfb4b2959170ad508bf4300b48b5edabba0e6702")
+
+
 def reviewed_fixture_bytes(path: str, data: bytes) -> bytes:
     # Existing rejection tests deliberately exercise one synthetic CGNAT address.
     # This exception applies only to the selector-list line in these two files,
@@ -285,7 +291,7 @@ class Scanner:
         data = self.blob(oid)
         if data.startswith(b"version https://git-lfs.github.com/spec/v1"):
             self.findings.add(Finding(scope, label, "lfs-content-not-scanned"))
-        if not is_text(data) or mode == b"120000":
+        if mode == b"120000" or (not is_text(data) and not reviewed_artwork(path, data)):
             self.findings.add(Finding(scope, label, "binary-or-symlink-not-reviewed"))
         self.inspect(reviewed_fixture_bytes(path, data), scope, label)
 
@@ -357,7 +363,7 @@ class Scanner:
                 if data is None:
                     continue
                 self.total += len(data)
-                if not is_text(data):
+                if not is_text(data) and not reviewed_artwork(path, data):
                     self.findings.add(Finding("worktree", label, "binary-not-reviewed"))
                 self.inspect(reviewed_fixture_bytes(path, data), "worktree", label)
         finally:
