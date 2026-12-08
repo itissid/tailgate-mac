@@ -342,7 +342,7 @@ protocol HTTPTransport: Sendable {
 }
 private enum WireError: Error { case transport, oversized, response, redirect }
 
-private struct PinnedHTTPS: HTTPTransport {
+struct PinnedHTTPS: HTTPTransport {
     @MainActor func sendWrite(_ request: URLRequest, limit: Int, beforeDispatch: @escaping @MainActor () throws -> Void) async throws -> HTTPResult {
         guard request.url?.scheme == "https", request.url?.host == "api.tailscale.com", request.url?.port == nil,
               request.url?.user == nil, request.url?.password == nil else { throw TailnetAPIError.notDispatched }
