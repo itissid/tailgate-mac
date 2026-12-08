@@ -85,10 +85,12 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
     var inventoriesRead = 0
     var validated: [Data] = []
     var submitted: [(Data, String)] = []
-    var onApply: (() -> Void)?
+    var onApply: (@MainActor () -> Void)?
+    var onPolicyRead: (@MainActor () -> Void)?
     var onWriterToken: (@MainActor () -> Void)?
     func getPolicy(using: OAuthCredential) async throws -> PolicySnapshot {
         policiesRead += 1
+        if let onPolicyRead { await onPolicyRead() }
         if let policyFailure { throw policyFailure }
         if readFails { throw ControllerFault.interrupted }; return snapshot
     }
@@ -98,7 +100,8 @@ private final class ControllerAPI: LiveAPI, @unchecked Sendable {
     func apply(_ candidate: Data, ifMatch: String, using: OAuthCredential, beforeDispatch: @escaping @MainActor () throws -> Void) async throws -> PolicySnapshot {
         if let action = onWriterToken { await action() }
         do { try await beforeDispatch() } catch { throw TailnetAPIError.notDispatched }
-        submitted.append((candidate, ifMatch)); onApply?()
+        submitted.append((candidate, ifMatch))
+        if let onApply { await onApply() }
         switch applyMode {
         case .stale: throw TailnetAPIError.stalePolicy
         case .unknown:
@@ -410,6 +413,12 @@ private actor PrepareFailureWire: HTTPTransport {
         #expect(api.submitted.first?.0 == candidate); #expect(api.submitted.first?.1 == "\"fixture-1\"")
         #expect(trust.reservations[review.id] == Data(SHA256.hash(data: Data(review.text.utf8))))
         #expect(trust.outcomes[review.id] == "applied"); #expect(trust.unresolved == nil)
+        #expect(api.policiesRead == 3)
+        let receiptBytes = try #require(trust.slots["receipt"])
+        let receipt = try #require(JSONSerialization.jsonObject(with: receiptBytes) as? [String: Any])
+        #expect(receipt["postETag"] as? String == "\"fixture-2\"")
+        #expect(receipt["readbackETag"] as? String == receipt["postETag"] as? String)
+        #expect(receipt["postAcknowledgedAt"] != nil && receipt["appliedAt"] != nil)
         await #expect(throws: LiveFailure.obsolete) { try await c.execute(review) }
         #expect(api.submitted.count == 1)
     }
@@ -516,6 +525,74 @@ private actor PrepareFailureWire: HTTPTransport {
             let review = try await c.prepare(proposal: Compiler.example); localAPI.applyMode = mode
             await #expect(throws: LiveFailure.unknown) { try await c.execute(review) }
             #expect(localTrust.unresolved == review.id); #expect(localAPI.submitted.count == 1)
+        }
+    }
+    @Test func acknowledgedPOSTIsNotConfirmationWhenIndependentReaderGETFails() async throws {
+        let c = try configured(), review = try await c.prepare(proposal: Compiler.example)
+        api.onApply = { api.policyFailure = TailnetAPIError.credentialRejected }
+        await #expect(throws: LiveFailure.unknown) { try await c.execute(review) }
+        #expect(api.policiesRead == 3)
+        #expect(api.submitted.count == 1)
+        #expect(trust.outcomes[review.id] == "unknown")
+        #expect(trust.unresolved == review.id)
+        await #expect(throws: LiveFailure.obsolete) { try await c.execute(review) }
+        await #expect(throws: LiveFailure.blocked) { try await controller().prepare(proposal: Compiler.example) }
+        #expect(api.submitted.count == 1)
+    }
+    private enum PostDispatchFailure: CaseIterable {
+        case revokedBeforeRead, revokedDuringRead, expiredBeforeRead, expiredDuringRead
+        case changedConfigurationBeforeRead, changedConfigurationDuringRead
+        case acknowledgementStore, confirmationStore
+    }
+    @Test func postDispatchInvalidationAndStoreFailuresLeaveTheIntentUnresolved() async throws {
+        for failure in PostDispatchFailure.allCases {
+            let localTrust = ControllerTrust(), localAPI = ControllerAPI()
+            var now = ContinuousClock.now, connected = true
+            let c = LiveController(trust: localTrust, makeAPI: { _ in localAPI }, clock: { now })
+            try c.configure(tailnet: ControllerFixture.tailnet, vm: "demo-vm", source: "tag:demo-client",
+                            readClientID: "fixture-reader", readSecret: "fixture-reader-material",
+                            writeClientID: "fixture-writer", writeSecret: "fixture-writer-material")
+            let review = try await c.prepare(proposal: Compiler.example)
+            localAPI.onApply = {
+                switch failure {
+                case .revokedBeforeRead: connected = false
+                case .expiredBeforeRead: now = now.advanced(by: .seconds(121))
+                case .changedConfigurationBeforeRead: localTrust.slots["configuration"] = Data("replaced".utf8)
+                case .acknowledgementStore: localTrust.denyReceipt = true
+                default: break
+                }
+            }
+            localAPI.onPolicyRead = {
+                guard localAPI.policiesRead == 3 else { return }
+                switch failure {
+                case .revokedDuringRead: connected = false
+                case .expiredDuringRead: now = now.advanced(by: .seconds(121))
+                case .changedConfigurationDuringRead: localTrust.slots["configuration"] = Data("replaced".utf8)
+                case .confirmationStore: localTrust.denyReceipt = true
+                default: break
+                }
+            }
+            await #expect(throws: LiveFailure.unknown) {
+                try await c.execute(review, sessionValidity: { if !connected { throw ControllerFault.denied } })
+            }
+            let didRead: Bool
+            switch failure {
+            case .revokedDuringRead, .expiredDuringRead, .changedConfigurationDuringRead, .confirmationStore: didRead = true
+            default: didRead = false
+            }
+            #expect(localAPI.policiesRead == (didRead ? 3 : 2))
+            #expect(localAPI.submitted.count == 1)
+            #expect(localTrust.unresolved == review.id)
+            #expect(localTrust.outcomes[review.id] == "unknown")
+            let bytes = try #require(localTrust.slots["receipt"])
+            let receipt = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            #expect(receipt["appliedAt"] == nil)
+            #expect(receipt["readbackETag"] == nil)
+            #expect((receipt["postAcknowledgedAt"] != nil) == didRead)
+            let restart = LiveController(trust: localTrust, makeAPI: { _ in localAPI }, clock: { .now })
+            await #expect(throws: LiveFailure.blocked) { try await restart.prepare(proposal: Compiler.example) }
+            await #expect(throws: LiveFailure.obsolete) { try await c.execute(review) }
+            #expect(localAPI.submitted.count == 1)
         }
     }
     @Test func journalFinishFailureIsUnknownWithoutRetry() async throws {

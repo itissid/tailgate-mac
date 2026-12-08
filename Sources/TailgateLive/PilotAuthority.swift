@@ -85,6 +85,19 @@ extension PilotItems: PilotAuthorityStorage {}
         _ = try LocalInstall.validate()
         self.init(items: try PilotItems(), keys: PilotEnclaveKeys())
     }
+    /// Reviewed successor only. No default namespace, local UI authority,
+    /// legacy fallback or admission issuer is selected by this construction.
+    /// Keeping the guard underneath the authority covers every journal mutation
+    /// and checks again after any interactive Secure Enclave operation returns.
+    static func reviewedHelper(source: @escaping HelperXPCSnapshotSource,
+                               lifetime: ReviewedAuthorityLifetime) throws -> PilotAuthority {
+        try lifetime.validate()
+        let items = try PilotItems(previewHelperSource: source)
+        try lifetime.validate()
+        return PilotAuthority(items: ReviewedAuthorityStorage(base: items, lifetime: lifetime),
+            keys: ReviewedAuthorityKeys(base: PilotEnclaveKeys(), lifetime: lifetime))
+    }
+
     // Internal injection is for offline tests, not an alternate public authority.
     init(items: PilotAuthorityStorage, keys: PilotAuthorityKeys) {
         self.items = items; self.keys = keys

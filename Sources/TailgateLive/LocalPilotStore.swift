@@ -30,16 +30,25 @@ import Security
     /// Helper-only storage, never selected by a client or a fallback. The default
     /// source verifies the real fixed helper bundle/path and running signature.
     /// Missing manifest or cutover failure rejects before any Keychain operation.
-    init(helperSource: @escaping HelperXPCSnapshotSource = HelperInstallSnapshot.source(for: .authority)) throws {
-        helperSnapshot = try helperSource()
-        self.helperSource = helperSource
-        scope = .helper
+    convenience init(helperSource: @escaping HelperXPCSnapshotSource = HelperInstallSnapshot.source(for: .authority)) throws {
+        try self.init(scope: .helper, verifiedSource: helperSource)
+    }
+
+    /// Separate reviewed successor. Never scans or retries an older service name.
+    convenience init(previewHelperSource: @escaping HelperXPCSnapshotSource) throws {
+        try self.init(scope: .reviewedHelper, verifiedSource: previewHelperSource)
+    }
+
+    private init(scope: PilotStoreRules.Scope, verifiedSource: @escaping HelperXPCSnapshotSource) throws {
+        helperSnapshot = try verifiedSource()
+        helperSource = verifiedSource
+        self.scope = scope
         appPath = Bundle.main.bundleURL.path
         path = try PilotStoreRules.loginPath(home: Self.accountHome())
     }
 
     private func validateInstalledIdentity() throws {
-        if scope == .helper {
+        if scope != .readiness {
             guard let helperSource, let helperSnapshot,
                   try helperSource() == helperSnapshot else { throw MacTrustError.untrustedApplication }
         } else {
@@ -377,13 +386,14 @@ struct PilotStoreDiagnostic {
 enum PilotStoreRules {
     static let service = "dev.tailgate.local-review.pilot.v1"
     enum Scope {
-        case readiness, helper
+        case readiness, helper, reviewedHelper
         var service: String {
             switch self {
             case .readiness: return PilotStoreRules.service
             // Fresh namespace for the corrected helper identity/session build.
             // Never probe or fall back to earlier helper or legacy UI services.
             case .helper: return "dev.tailgate.local-review.authority.session.v2"
+            case .reviewedHelper: return "dev.tailgate.local-review.authority.reviewed.v3"
             }
         }
     }

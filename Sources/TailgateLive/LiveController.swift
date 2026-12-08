@@ -66,7 +66,9 @@ public struct LiveReview: Identifiable, Sendable {
     public let fingerprint: String
     fileprivate init(id: UUID, text: String) { self.id = id; self.text = text; self.fingerprint = hash(Data(text.utf8)) }
 }
-private struct Configuration: Codable {
+// Helper enrollment and controller decoding must agree on the exact stored schema.
+// Module-internal only; never transport this writer-bearing value over XPC.
+struct Configuration: Codable {
     let tailnet, vm, source, readID, readSecret, writeID, writeSecret: String
     // Read legacy pinned setups without rewriting immutable Keychain configuration.
     // New policy-only setup never supplies or stores a device identity.
@@ -114,6 +116,8 @@ private struct Receipt: Codable {
     let id: UUID, fingerprint: String, tailnet: String, vm: String, nodeKey: String?, tag: String
     let baseETag: String, baseHash: String, candidateHash: String
     var postETag: String?, appliedAt: Date?
+    // POST acknowledgement is not a reader observation. Optional for historical receipts.
+    var postAcknowledgedAt: Date?, readbackETag: String?
 }
 
 /// The CLI does not depend on this module. Production construction has no source of
@@ -324,11 +328,34 @@ private struct Receipt: Codable {
             }
             try? trust.finishIntent(id: review.id, outcome: "unknown"); throw LiveFailure.unknown
         }
-        guard post.etag != p.etag, post.bytes == p.candidate else {
+        guard TailnetAPI.isStrongETag(post.etag), post.etag != p.etag, post.bytes == p.candidate else {
             try? trust.finishIntent(id: review.id, outcome: "unknown"); throw LiveFailure.unknown
         }
-        receipt.postETag = post.etag; receipt.appliedAt = Date()
-        do { try save(receipt); try trust.finishIntent(id: review.id, outcome: "applied") } catch { throw LiveFailure.unknown }
+        @MainActor func confirmable() throws {
+            try current()
+            guard hash(try self.trust.load(slot: "configuration")) == p.cfgStamp else { throw LiveFailure.obsolete }
+        }
+        do {
+            try confirmable()
+            // Persist the acknowledgement without resolving the intent. A crash,
+            // cancellation, or failed GET from here leaves recovery evidence and
+            // the outstanding lock; POST bytes alone never confirm application.
+            receipt.postETag = post.etag; receipt.postAcknowledgedAt = Date()
+            try save(receipt)
+            try confirmable()
+            let observed = try await api.getPolicy(using: c.reader)
+            try confirmable()
+            guard TailnetAPI.isStrongETag(observed.etag), observed.etag == post.etag,
+                  observed.bytes == p.candidate else { throw LiveFailure.unknown }
+            // An intervening policy version, even one with identical bytes, is
+            // not this write's readback. Only the acknowledged version qualifies.
+            receipt.readbackETag = observed.etag; receipt.appliedAt = Date()
+            try save(receipt)
+            try trust.finishIntent(id: review.id, outcome: "applied")
+        } catch {
+            try? trust.finishIntent(id: review.id, outcome: "unknown")
+            throw LiveFailure.unknown
+        }
         return "Policy write confirmed. No key was issued. No device was enrolled or tagged, and device reachability was not verified."
     }
     private func save(_ r: Receipt) throws { try trust.store(slot: "receipt", value: JSONEncoder().encode(r)) }

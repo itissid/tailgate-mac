@@ -103,7 +103,7 @@ private enum PilotFault: Error { case missing, denied, duplicate, blocked, unexp
 }
 
 private struct PilotStep: Sendable {
-    enum Response: Sendable { case fixed(HTTPResult), storePolicy, readStoredPolicy }
+    enum Response: Sendable { case fixed(HTTPResult), loseReply, storePolicy, storePolicyAndLoseReply, readStoredPolicy }
     let method: String
     let suffix: String
     let body: Data?
@@ -173,10 +173,12 @@ private actor PilotWire: HTTPTransport {
         if step.suffix.hasSuffix("/acl/validate") { validated.append(try #require(request.httpBody)) }
         switch step.response {
         case .fixed(let response): return response
-        case .storePolicy:
+        case .loseReply: throw PilotFault.unexpectedRequest
+        case .storePolicy, .storePolicyAndLoseReply:
             try #require(write && request.httpMethod == "POST")
             try #require(step.etag == PilotFixture.originalETag)
             storedPolicy = try #require(request.httpBody); writeCount += 1
+            if case .storePolicyAndLoseReply = step.response { throw PilotFault.unexpectedRequest }
             return PilotFixture.policy(storedPolicy, etag: PilotFixture.storedETag)
         case .readStoredPolicy:
             try #require(!write && request.httpMethod == "GET")
@@ -241,6 +243,7 @@ private actor PilotWire: HTTPTransport {
                 if path == .applied {
                     try await wire.enqueue(method: "POST", suffix: "acl", scope: PilotFixture.writeScope, body: candidate,
                                            etag: PilotFixture.originalETag, writer: true, response: .storePolicy)
+                    try await wire.enqueue(method: "GET", suffix: "acl", scope: PilotFixture.policyScope, response: .readStoredPolicy)
                     #expect(try await controller.execute(review).contains("No key was issued"))
                 } else {
                     await #expect(throws: LiveFailure.stale) { try await controller.execute(review) }
@@ -258,9 +261,9 @@ private actor PilotWire: HTTPTransport {
                 #expect(trust.outcomes[review.id] == "applied")
                 try await wire.enqueue(method: "GET", suffix: "acl", scope: PilotFixture.policyScope, response: .readStoredPolicy)
                 #expect(try await controller.reconcile() == "Current policy matches the candidate. No outstanding write lock. No changes made.")
-                #expect(await wire.readbacks == [candidate])
+                #expect(await wire.readbacks == [candidate, candidate])
                 #expect(await wire.storedPolicy == candidate); #expect(await wire.writeCount == 1)
-                #expect(await wire.requests.count == 14)
+                #expect(await wire.requests.count == 16)
                 // Reconciliation made no new approval or write journal entry.
                 #expect(trust.signed.count == 1); #expect(trust.reservations.count == 1)
             } else {
@@ -276,4 +279,74 @@ private actor PilotWire: HTTPTransport {
             #expect(!requests.contains { $0.url?.path.contains("/keys") == true || ($0.httpMethod != "GET" && $0.url?.path.contains("/devices") == true) })
         }
     }
+    private enum ReadbackFailure: CaseIterable {
+        case denied, differentBody, differentVersion, priorVersion, weakETag, malformedBody, lostReadReply, lostWriteReply
+    }
+
+    @Test func independentReaderFailureIsUnknownAndNeverRepeatsThePolicyPOST() async throws {
+        let candidate = try PilotFixture.expectedCandidate()
+        for failure in ReadbackFailure.allCases {
+            let trust = PilotTrust(), wire = PilotWire()
+            func controller() -> LiveController {
+                LiveController(trust: trust, makeAPI: { try TailnetAPI(tailnet: $0, transport: wire) }, clock: { .now })
+            }
+            let c = controller()
+            try c.configure(tailnet: PilotFixture.tailnet, vm: PilotFixture.vm, source: PilotFixture.source,
+                            readClientID: PilotFixture.readerID, readSecret: PilotFixture.readerSecret,
+                            writeClientID: PilotFixture.writerID, writeSecret: PilotFixture.writerSecret)
+            try await wire.enqueue(method: "GET", suffix: "acl", scope: PilotFixture.policyScope,
+                                   response: .fixed(PilotFixture.policy(PilotFixture.base, etag: PilotFixture.originalETag)))
+            try await wire.enqueue(method: "GET", suffix: "devices?fields=all", scope: PilotFixture.inventoryScope,
+                                   response: .fixed(HTTPResult(status: 200, headers: [:], body: PilotFixture.inventory())))
+            try await wire.enqueue(method: "POST", suffix: "acl/validate", scope: PilotFixture.policyScope, body: candidate,
+                                   response: .fixed(HTTPResult(status: 200, headers: [:], body: Data())))
+            let review = try await c.prepare(handoff: PilotFixture.handoff)
+            try await wire.enqueue(method: "GET", suffix: "acl", scope: PilotFixture.policyScope,
+                                   response: .fixed(PilotFixture.policy(PilotFixture.base, etag: PilotFixture.originalETag)))
+            try await wire.enqueue(method: "GET", suffix: "devices?fields=all", scope: PilotFixture.inventoryScope,
+                                   response: .fixed(HTTPResult(status: 200, headers: [:], body: PilotFixture.inventory())))
+            try await wire.enqueue(method: "POST", suffix: "acl", scope: PilotFixture.writeScope, body: candidate,
+                                   etag: PilotFixture.originalETag, writer: true,
+                                   response: failure == .lostWriteReply ? .storePolicyAndLoseReply : .storePolicy)
+            if failure != .lostWriteReply {
+                let result: PilotStep.Response
+                switch failure {
+                case .denied: result = .fixed(HTTPResult(status: 403, headers: [:], body: Data("private-server-diagnostic".utf8)))
+                case .differentBody: result = .fixed(PilotFixture.policy(PilotFixture.base, etag: PilotFixture.storedETag))
+                case .differentVersion: result = .fixed(PilotFixture.policy(candidate, etag: "\"offline-policy-3\""))
+                case .priorVersion: result = .fixed(PilotFixture.policy(candidate, etag: PilotFixture.originalETag))
+                case .weakETag: result = .fixed(PilotFixture.policy(candidate, etag: "W/" + PilotFixture.storedETag))
+                case .malformedBody: result = .fixed(PilotFixture.policy(Data("not-a-policy".utf8), etag: PilotFixture.storedETag))
+                case .lostReadReply: result = .loseReply
+                case .lostWriteReply: throw PilotFault.unexpectedRequest
+                }
+                try await wire.enqueue(method: "GET", suffix: "acl", scope: PilotFixture.policyScope, response: result)
+            }
+            await #expect(throws: LiveFailure.unknown) { try await c.execute(review) }
+            #expect(await wire.storedPolicy == candidate)
+            #expect(await wire.writeCount == 1)
+            #expect(await wire.remaining == 0)
+            #expect(trust.outcomes[review.id] == "unknown")
+            #expect(try trust.unresolvedID() == review.id)
+            let receiptData = try #require(trust.slots["receipt"])
+            let receipt = try #require(JSONSerialization.jsonObject(with: receiptData) as? [String: Any])
+            #expect(receipt["candidateHash"] as? String == PilotFixture.sha(candidate))
+            #expect(receipt["appliedAt"] == nil && receipt["readbackETag"] == nil)
+            #expect((receipt["postAcknowledgedAt"] != nil) == (failure != .lostWriteReply))
+            #expect(!String(decoding: receiptData, as: UTF8.self).contains(PilotFixture.readerSecret))
+            #expect(!String(decoding: receiptData, as: UTF8.self).contains(PilotFixture.writerSecret))
+            let count = await wire.requests.count
+            await #expect(throws: LiveFailure.obsolete) { try await c.execute(review) }
+            await #expect(throws: LiveFailure.blocked) { try await controller().prepare(handoff: PilotFixture.handoff) }
+            #expect(await wire.requests.count == count)
+            // PilotWire independently checks every token body, reader scope and
+            // authorization header; the writer token is used for the one POST only.
+            #expect(count == (failure == .lostWriteReply ? 12 : 14))
+            let posts = await wire.requests.filter { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/acl") == true }
+            #expect(posts.count == 1)
+            #expect(posts.first?.httpBody == candidate)
+            #expect(posts.first?.value(forHTTPHeaderField: "If-Match") == PilotFixture.originalETag)
+        }
+    }
+
 }
